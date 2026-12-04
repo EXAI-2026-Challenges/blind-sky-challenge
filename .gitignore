@@ -1,5 +1,8 @@
 .venv/
 data/
 cache/
+weights/
+outputs/
 submissions/
 __pycache__/
+
