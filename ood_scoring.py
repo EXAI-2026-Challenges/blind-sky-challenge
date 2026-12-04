@@ -1,16 +1,14 @@
-"""Exempt bank builder, 3-Block Semantic OOD Engine, diagnostic GMM, and Robust Multi-Prior LOCO optimizer.
+"""Phase 1 (v4_master) + Phase 2 (v4_dual_5fold with Unnormalized Reverse Drift & N=10,000 OOF) OOD Engine.
 
 STRICT INVARIANTS:
   - HIGHER score => MORE LIKELY `unknown` (OOD). LOWER => MORE LIKELY known (ID).
-  - Strictly inductive per-sample scoring (NEVER fits on test data).
-  - Pruned noisy signals: ZERO RMDS, PerClassCalibrator, LogitNorm+Energy, raw Z-scoring,
-    astro_knn, knn_mid, cosine_proto, or knn_multi_final in the default fusion pool.
-  - 3-Block Semantic Pooling (only 2-3 DOF):
-      B_final    = mean(RP(maha_final), RP(maha_l2_final), RP(maha_pcc_final), RP(vim_resid_final))
-      B_mid      = RP(maha_mid)
-      B_astro    = 0.5 * RP(astro_maha) + 0.5 * RP(astro_maha_pcc_pred)
-      B_disagree = RP(ens_jsd_cal)  [multi-model ensembles only]
-  - Optional diagnostic signal `gmm_pcc_l2` (2-component per-class GMM on L2(emb_final), 0 model params).
+  - Strictly per-sample inductive (NEVER fits on test data).
+  - Phase 1 (v4_master):
+      S_v4 = 0.50 * B_react5 + 0.15 * B_spatial4 + 0.15 * B_xmod88 + 0.20 * B_studt
+  - Phase 2 (v4_dual_5fold, exact N=10,000 OOF calibrated):
+      S_dual_core   = 0.55 * B_react5 + 0.20 * B_frozen + 0.25 * B_rev_drift
+      S_dual_master = 0.35 * B_react5 + 0.15 * B_frozen + 0.15 * B_rev_drift
+                    + 0.10 * B_spatial4 + 0.10 * B_xmod88 + 0.10 * B_studt + 0.05 * RP(ens_jsd)
 """
 
 from __future__ import annotations
@@ -20,32 +18,50 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.numpy import load_file as load_safetensors_np, save_file as save_safetensors_np
 from scipy.optimize import minimize_scalar
 from scipy.stats import norm
-from sklearn.cluster import KMeans
-from sklearn.metrics import f1_score, roc_auc_score
 import torch
 import torch.nn.functional as F
 
 from astro_features import AstroFeatureScaler
 from config import KNOWN_CLASSES, OODConfig
 
-# Clean pruned fusion signal set (100% buffer-only, zero k-NN needed!)
-FINAL_BLOCK_SIGNALS: tuple[str, ...] = ("maha_final", "maha_l2_final", "maha_pcc_final", "vim_resid_final")
-MID_BLOCK_SIGNALS: tuple[str, ...] = ("maha_mid",)
-ASTRO_BLOCK_SIGNALS: tuple[str, ...] = ("astro_maha", "astro_maha_pcc_pred")
-CORE_SIGNALS: tuple[str, ...] = FINAL_BLOCK_SIGNALS + MID_BLOCK_SIGNALS + ASTRO_BLOCK_SIGNALS
-DIAGNOSTIC_SIGNALS: tuple[str, ...] = ("gmm_pcc_l2",)
-ALL_COMPUTED_SIGNALS: tuple[str, ...] = CORE_SIGNALS + DIAGNOSTIC_SIGNALS
+REACT5_SIGNALS: tuple[str, ...] = (
+    "react_cl2n_sh010",
+    "react_l2_sh010",
+    "react_cl2n_pca256",
+    "react_ctr_cl2n_pca256",
+    "react_vim_cl2n_k256",
+)
+REACT5_2SIDE_SIGNALS: tuple[str, ...] = (
+    "react2s_cl2n_sh010",
+    "react2s_l2_sh010",
+    "react2s_cl2n_pca256",
+    "react2s_ctr_cl2n_pca256",
+    "react2s_vim_cl2n_k256",
+)
+SPATIAL4_SIGNALS: tuple[str, ...] = (
+    "sp_hd_r1_std",
+    "sp_hd_a180_ch",
+    "sp_b5_r1",
+    "sp_b5_r2_std",
+)
+FROZEN5_SIGNALS: tuple[str, ...] = (
+    "frz_cl2n_sh010",
+    "frz_l2_sh010",
+    "frz_cl2n_pca256",
+    "frz_ctr_cl2n_pca256",
+    "frz_vim_cl2n_k256",
+)
+V4_MASTER_SIGNALS: tuple[str, ...] = (
+    REACT5_SIGNALS + REACT5_2SIDE_SIGNALS + SPATIAL4_SIGNALS + ("xmod88", "studt")
+)
+V4_DUAL_SIGNALS: tuple[str, ...] = (
+    V4_MASTER_SIGNALS + FROZEN5_SIGNALS + ("rev_drift", "ens_jsd")
+)
 
-DEFAULT_BLOCK_WEIGHTS_SINGLE: dict[str, float] = {"B_final": 0.80, "B_mid": 0.10, "B_astro": 0.10}
-DEFAULT_BLOCK_WEIGHTS_ENS: dict[str, float] = {"B_final": 0.75, "B_mid": 0.08, "B_astro": 0.09, "B_disagree": 0.08}
-
-
-# ---------------------------------------------------------------------------
-# Basic Calibration & Linear Algebra Helpers
-# ---------------------------------------------------------------------------
 
 def softmax_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
     z = np.asarray(logits, dtype=np.float64) / float(temperature)
@@ -65,8 +81,8 @@ def fit_temperature(val_logits: np.ndarray, val_labels: np.ndarray) -> float:
     return float(np.exp(res.x))
 
 
-def cross_model_disagreement(probs_list: Sequence[np.ndarray]) -> np.ndarray:
-    """Temperature-calibrated Jensen-Shannon divergence across M >= 2 models (`ens_jsd_cal`)."""
+def cross_model_jsd(probs_list: Sequence[np.ndarray]) -> np.ndarray:
+    """Strictly per-sample Jensen-Shannon divergence across temperature-calibrated fold probs."""
     if len(probs_list) < 2:
         n = len(probs_list[0]) if probs_list else 0
         return np.zeros(n, dtype=np.float64)
@@ -82,33 +98,37 @@ def _l2_normalize(x: np.ndarray, eps: float = 1e-8) -> np.ndarray:
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), eps)
 
 
-def fit_shrinkage_precision(centered: np.ndarray, method: str = "lw") -> np.ndarray:
-    """Fast BLAS Ledoit-Wolf or OAS shrinkage precision matrix (strictly positive definite)."""
+def smoothed_val_quantile(val_scores: np.ndarray, q: float) -> float:
+    qs = np.clip([q - 0.005, q, q + 0.005], 0.001, 0.999)
+    return float(np.mean(np.quantile(np.asarray(val_scores, dtype=np.float64), qs)))
+
+
+def _fixed_shrink_precision(centered: np.ndarray, lam: float) -> np.ndarray:
     x = np.asarray(centered, dtype=np.float64)
     n, d = x.shape
-    emp_cov = (x.T @ x) / float(max(n, 1))
-    mu = float(np.trace(emp_cov)) / float(d)
-    tr_s2 = float(np.sum(emp_cov * emp_cov))
-
-    if method == "oas":
-        tr_s = mu * d
-        num = (1.0 - 2.0 / d) * tr_s2 + tr_s * tr_s
-        den = (n + 1.0 - 2.0 / d) * (tr_s2 - (tr_s * tr_s) / d)
-        shrink = 1.0 if den <= 1e-18 else float(np.clip(num / den, 0.0, 1.0))
-    else:
-        delta = max(tr_s2 - d * mu * mu, 0.0)
-        sq_norms = np.sum(x * x, axis=1)
-        beta = max((float(np.sum(sq_norms * sq_norms)) / float(n) - tr_s2) / float(n), 0.0)
-        shrink = 1.0 if delta <= 1e-18 else float(np.clip(beta / delta, 0.0, 1.0))
-
-    shrunk = (1.0 - shrink) * emp_cov
-    shrunk.flat[:: d + 1] += shrink * mu + max(mu * 1e-6, 1e-9)
+    cov = (x.T @ x) / float(max(n, 1))
+    mu = float(np.trace(cov)) / float(d)
+    shrunk = (1.0 - float(lam)) * cov
+    floor = max(mu * 1e-6, 1e-9)
+    shrunk.flat[:: d + 1] += float(lam) * mu + floor
     eigvals, eigvecs = np.linalg.eigh(shrunk)
-    eigvals = np.maximum(eigvals, max(mu * 1e-6, 1e-9))
+    eigvals = np.maximum(eigvals, floor)
     return (eigvecs * (1.0 / eigvals)) @ eigvecs.T
 
 
-def _maha_min_shared(x: np.ndarray, means: np.ndarray, prec: np.ndarray) -> np.ndarray:
+def _fit_pca_basis(x: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    x64 = np.asarray(x, dtype=np.float64)
+    mu0 = x64.mean(axis=0)
+    xc = x64 - mu0[None, :]
+    n, d = xc.shape
+    cov = (xc.T @ xc) / float(max(n - 1, 1))
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    order = np.argsort(eigvals)[::-1]
+    k_eff = min(int(k), d)
+    return mu0, eigvecs[:, order[:k_eff]]
+
+
+def _maha_min(x: np.ndarray, means: np.ndarray, prec: np.ndarray) -> np.ndarray:
     sq = np.empty((len(x), len(means)), dtype=np.float64)
     for c in range(len(means)):
         diff = x - means[c]
@@ -116,14 +136,23 @@ def _maha_min_shared(x: np.ndarray, means: np.ndarray, prec: np.ndarray) -> np.n
     return np.sqrt(np.maximum(sq.min(axis=1), 0.0))
 
 
-# ---------------------------------------------------------------------------
-# Global Rank-Probit Calibrator with Smooth Upper/Lower Tail Extrapolation
-# ---------------------------------------------------------------------------
+def _fit_ridge(x: np.ndarray, y: np.ndarray, alpha: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Closed-form Ridge regression Y ~ (X - x_mu) @ W + y_mu in float64."""
+    x64 = np.asarray(x, dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64)
+    x_mu = x64.mean(axis=0)
+    y_mu = y64.mean(axis=0)
+    xc = x64 - x_mu[None, :]
+    yc = y64 - y_mu[None, :]
+    d = xc.shape[1]
+    gram = xc.T @ xc
+    gram.flat[:: d + 1] += float(alpha)
+    w = np.linalg.solve(gram, xc.T @ yc)
+    return x_mu, y_mu, w
+
 
 @dataclass
 class RankProbitCalibrator:
-    """Outlier-proof global Rank-Probit + smooth upper/lower tail extrapolation."""
-
     grid_x: np.ndarray
     grid_z: np.ndarray
     q_lo: float
@@ -149,16 +178,7 @@ class RankProbitCalibrator:
         z_lo, z05, z95, z_hi = float(norm.ppf(p_lo)), float(norm.ppf(0.05)), float(norm.ppf(0.95)), float(norm.ppf(p_hi))
         slope_hi = (z_hi - z95) / max(q99 - q95, iqr_s * 0.25, 1e-6)
         slope_lo = (z05 - z_lo) / max(q05 - q01, iqr_s * 0.25, 1e-6)
-        return cls(
-            grid_x=qx.astype(np.float32),
-            grid_z=qz.astype(np.float32),
-            q_lo=q01,
-            q_hi=q99,
-            z_lo=z_lo,
-            z_hi=z_hi,
-            slope_lo=slope_lo,
-            slope_hi=slope_hi,
-        )
+        return cls(qx.astype(np.float32), qz.astype(np.float32), q01, q99, z_lo, z_hi, slope_lo, slope_hi)
 
     def transform(self, scores: np.ndarray) -> np.ndarray:
         s = np.asarray(scores, dtype=np.float64)
@@ -178,651 +198,589 @@ class RankProbitCalibrator:
     def from_tensors(cls, grid_x: np.ndarray, grid_z: np.ndarray, meta_vec: np.ndarray) -> "RankProbitCalibrator":
         m = np.asarray(meta_vec, dtype=np.float64)
         return cls(
-            grid_x=np.asarray(grid_x, dtype=np.float32),
-            grid_z=np.asarray(grid_z, dtype=np.float32),
-            q_lo=float(m[0]),
-            q_hi=float(m[1]),
-            z_lo=float(m[2]),
-            z_hi=float(m[3]),
-            slope_lo=float(m[4]),
-            slope_hi=float(m[5]),
+            np.asarray(grid_x, dtype=np.float32),
+            np.asarray(grid_z, dtype=np.float32),
+            float(m[0]), float(m[1]), float(m[2]), float(m[3]), float(m[4]), float(m[5]),
         )
 
 
-# ---------------------------------------------------------------------------
-# Strictly Inductive Pure-Geometry + Classical Physics Detector
-# ---------------------------------------------------------------------------
+class _Norm5Det:
+    """Reusable 5-signal CL2N/L2/PCA-256/ViM detector on (emb_final, emb_ctr)."""
 
-class CompactOODDetector:
-    """Derives covariances, subspaces, per-class astro precisions, and 2-component L2 GMM strictly from training features."""
-
-    def __init__(self, num_classes: int = 5, cfg: OODConfig = OODConfig(), fit_gmm: bool = True) -> None:
+    def __init__(self, num_classes: int = 5, cfg: OODConfig = OODConfig(), prefix: str = "") -> None:
         self.num_classes = int(num_classes)
         self.cfg = cfg
-        self.fit_gmm = bool(fit_gmm)
+        self.prefix = prefix
 
-        # Final embedding geometry
-        self.f_means: np.ndarray | None = None
-        self.f_prec: np.ndarray | None = None
-        self.f_means_l2: np.ndarray | None = None
-        self.f_prec_l2: np.ndarray | None = None
-        self.f_pcc_precs: list[np.ndarray] | None = None
-        self.vim_origin: np.ndarray | None = None
-        self.vim_basis: np.ndarray | None = None
+    def fit(self, xf: np.ndarray, xc: np.ndarray, y: np.ndarray) -> "_Norm5Det":
+        xf64 = np.asarray(xf, dtype=np.float64)
+        xc64 = np.asarray(xc, dtype=np.float64)
+        y64 = np.asarray(y, dtype=np.int64)
+        k_cls = self.num_classes
 
-        # Diagnostic 2-component per-class GMM on L2(emb_final)
-        self.gmm_means_l2: list[np.ndarray] | None = None  # list of (2, D) per class
-        self.gmm_precs_l2: list[np.ndarray] | None = None  # per-class LW precision on within-subcluster residuals
+        self.mu_f = xf64.mean(axis=0)
+        self.mu_c = xc64.mean(axis=0)
+        xf_cl2n = _l2_normalize(xf64 - self.mu_f[None, :])
+        xf_l2 = _l2_normalize(xf64)
+        xc_cl2n = _l2_normalize(xc64 - self.mu_c[None, :])
 
-        # Intermediate layer geometry
-        self.m_means: np.ndarray | None = None
-        self.m_prec: np.ndarray | None = None
+        self.cl2n_means = np.stack([xf_cl2n[y64 == c].mean(0) for c in range(k_cls)], 0)
+        self.cl2n_prec = _fixed_shrink_precision(xf_cl2n - self.cl2n_means[y64], self.cfg.shrink_lam_full)
+        self.l2_means = np.stack([xf_l2[y64 == c].mean(0) for c in range(k_cls)], 0)
+        self.l2_prec = _fixed_shrink_precision(xf_l2 - self.l2_means[y64], self.cfg.shrink_lam_full)
 
-        # Classical 40-D astrophysical geometry (shared + per-class LW precision)
-        self.astro_scaler: AstroFeatureScaler | None = None
-        self.a_means: np.ndarray | None = None
-        self.a_prec: np.ndarray | None = None
-        self.a_pcc_precs: list[np.ndarray] | None = None
+        kf = min(self.cfg.pca_k, xf_cl2n.shape[1] // 2)
+        self.pca_mu0, self.pca_basis = _fit_pca_basis(xf_cl2n, kf)
+        zf = (xf_cl2n - self.pca_mu0[None, :]) @ self.pca_basis
+        self.pca_means = np.stack([zf[y64 == c].mean(0) for c in range(k_cls)], 0)
+        self.pca_prec = _fixed_shrink_precision(zf - self.pca_means[y64], self.cfg.shrink_lam_pca)
+
+        kc = min(self.cfg.pca_k, xc_cl2n.shape[1] // 2)
+        self.ctr_mu0, self.ctr_basis = _fit_pca_basis(xc_cl2n, kc)
+        zc = (xc_cl2n - self.ctr_mu0[None, :]) @ self.ctr_basis
+        self.ctr_means = np.stack([zc[y64 == c].mean(0) for c in range(k_cls)], 0)
+        self.ctr_prec = _fixed_shrink_precision(zc - self.ctr_means[y64], self.cfg.shrink_lam_pca)
+        return self
+
+    def score(self, xf: np.ndarray, xc: np.ndarray) -> dict[str, np.ndarray]:
+        xf64 = np.asarray(xf, dtype=np.float64)
+        xc64 = np.asarray(xc, dtype=np.float64)
+        xf_cl2n = _l2_normalize(xf64 - self.mu_f[None, :])
+        xf_l2 = _l2_normalize(xf64)
+        xc_cl2n = _l2_normalize(xc64 - self.mu_c[None, :])
+
+        s1 = _maha_min(xf_cl2n, self.cl2n_means, self.cl2n_prec)
+        s2 = _maha_min(xf_l2, self.l2_means, self.l2_prec)
+        df = xf_cl2n - self.pca_mu0[None, :]
+        zf = df @ self.pca_basis
+        s3 = _maha_min(zf, self.pca_means, self.pca_prec)
+        s5 = np.linalg.norm(df - (zf @ self.pca_basis.T), axis=-1)
+        zc = (xc_cl2n - self.ctr_mu0[None, :]) @ self.ctr_basis
+        s4 = _maha_min(zc, self.ctr_means, self.ctr_prec)
+        p = self.prefix
+        return {
+            f"{p}cl2n_sh010": s1,
+            f"{p}l2_sh010": s2,
+            f"{p}cl2n_pca256": s3,
+            f"{p}ctr_cl2n_pca256": s4,
+            f"{p}vim_cl2n_k256": s5,
+        }
+
+
+class _SingleCL2NMaha:
+    def __init__(self, num_classes: int = 5, lam: float = 0.10) -> None:
+        self.num_classes = int(num_classes)
+        self.lam = float(lam)
+
+    def fit(self, x: np.ndarray, y: np.ndarray) -> "_SingleCL2NMaha":
+        x64 = np.asarray(x, dtype=np.float64)
+        y64 = np.asarray(y, dtype=np.int64)
+        self.mu0 = x64.mean(axis=0)
+        xc = _l2_normalize(x64 - self.mu0[None, :])
+        self.means = np.stack([xc[y64 == c].mean(0) for c in range(self.num_classes)], 0)
+        self.prec = _fixed_shrink_precision(xc - self.means[y64], self.lam)
+        return self
+
+    def score(self, x: np.ndarray) -> np.ndarray:
+        xc = _l2_normalize(np.asarray(x, dtype=np.float64) - self.mu0[None, :])
+        return _maha_min(xc, self.means, self.prec)
+
+
+class V4MasterDetector:
+    """Computes ALL Phase 1 signals strictly from train: B_react5 (+2side diag), B_spatial4, B_xmod88, B_studt."""
+
+    def __init__(self, num_classes: int = 5, cfg: OODConfig = OODConfig()) -> None:
+        self.num_classes = int(num_classes)
+        self.cfg = cfg
 
     def fit(
         self,
-        train_emb_final: np.ndarray,
-        train_emb_mid: np.ndarray,
-        train_labels: np.ndarray,
-        train_astro: np.ndarray,
+        tr_feats: dict[str, np.ndarray],
+        tr_astro: np.ndarray,
+        y_tr: np.ndarray,
         astro_scaler: AstroFeatureScaler | None = None,
-    ) -> "CompactOODDetector":
-        xf = np.asarray(train_emb_final, dtype=np.float64)
-        xm = np.asarray(train_emb_mid, dtype=np.float64)
-        y = np.asarray(train_labels, dtype=np.int64)
-        n, df = xf.shape
+    ) -> "V4MasterDetector":
+        y = np.asarray(y_tr, dtype=np.int64)
+        ef = np.asarray(tr_feats["emb_final"], dtype=np.float64)
+        ec = np.asarray(tr_feats["emb_ctr"], dtype=np.float64)
 
-        # 1. Shared LW Mahalanobis on emb_final
-        self.f_means = np.stack([xf[y == c].mean(axis=0) for c in range(self.num_classes)], axis=0)
-        self.f_prec = fit_shrinkage_precision(xf - self.f_means[y], method="lw")
+        # 1a. ReAct upper clip (q98) strictly on train
+        self.c_hi_f = np.quantile(ef, self.cfg.react_q_hi, axis=0)
+        self.c_hi_c = np.quantile(ec, self.cfg.react_q_hi, axis=0)
+        ef_r = np.minimum(ef, self.c_hi_f[None, :])
+        ec_r = np.minimum(ec, self.c_hi_c[None, :])
+        self.react5_det = _Norm5Det(self.num_classes, self.cfg, prefix="react_").fit(ef_r, ec_r, y)
 
-        # 2. Shared LW Mahalanobis on L2(emb_final)
-        xf_l2 = _l2_normalize(xf)
-        self.f_means_l2 = np.stack([xf_l2[y == c].mean(axis=0) for c in range(self.num_classes)], axis=0)
-        self.f_prec_l2 = fit_shrinkage_precision(xf_l2 - self.f_means_l2[y], method="lw")
+        # 1b. Two-sided ReAct diagnostic [q03, q97]
+        self.c2_lo_f = np.quantile(ef, self.cfg.react_q_2side_lo, axis=0)
+        self.c2_hi_f = np.quantile(ef, self.cfg.react_q_2side_hi, axis=0)
+        self.c2_lo_c = np.quantile(ec, self.cfg.react_q_2side_lo, axis=0)
+        self.c2_hi_c = np.quantile(ec, self.cfg.react_q_2side_hi, axis=0)
+        ef_2s = np.clip(ef, self.c2_lo_f[None, :], self.c2_hi_f[None, :])
+        ec_2s = np.clip(ec, self.c2_lo_c[None, :], self.c2_hi_c[None, :])
+        self.react2s_det = _Norm5Det(self.num_classes, self.cfg, prefix="react2s_").fit(ef_2s, ec_2s, y)
 
-        # 3. Per-Class OAS Shrinkage Mahalanobis on emb_final
-        self.f_pcc_precs = []
-        for c in range(self.num_classes):
-            sub = xf[y == c] - self.f_means[c]
-            self.f_pcc_precs.append(fit_shrinkage_precision(sub, method="oas") if len(sub) >= 16 else self.f_prec)
-
-        # 4. Pure ViM Orthogonal Residual Subspace on emb_final
-        self.vim_origin = xf.mean(axis=0)
-        xc = xf - self.vim_origin[None, :]
-        cov = (xc.T @ xc) / float(max(1, n - 1))
-        eigvals, eigvecs = np.linalg.eigh(cov)
-        order = np.argsort(eigvals)[::-1]
-        eigvals = np.maximum(eigvals[order], 0.0)
-        eigvecs = eigvecs[:, order]
-        cum = np.cumsum(eigvals) / max(float(eigvals.sum()), 1e-12)
-        r = min(max(int(np.searchsorted(cum, self.cfg.vim_var_ratio) + 1), min(24, df // 4)), df // 2)
-        self.vim_basis = eigvecs[:, :r]
-
-        # 5. Diagnostic 2-component per-class GMM on L2(emb_final) with LW covariance regularization
-        if self.fit_gmm:
-            g_means, g_precs = [], []
-            for c in range(self.num_classes):
-                sub_l2 = xf_l2[y == c]
-                if len(sub_l2) >= 24:
-                    km = KMeans(n_clusters=2, n_init=5, random_state=42 + c).fit(sub_l2)
-                    centers = km.cluster_centers_.astype(np.float64)
-                    res = sub_l2 - centers[km.labels_]
-                    prec_c = fit_shrinkage_precision(res, method="lw")
-                else:
-                    centers = np.repeat(self.f_means_l2[c : c + 1], 2, axis=0)
-                    prec_c = self.f_prec_l2
-                g_means.append(centers)
-                g_precs.append(prec_c)
-            self.gmm_means_l2 = g_means
-            self.gmm_precs_l2 = g_precs
-
-        # 6. Intermediate layer OAS Mahalanobis
-        self.m_means = np.stack([xm[y == c].mean(axis=0) for c in range(self.num_classes)], axis=0)
-        self.m_prec = fit_shrinkage_precision(xm - self.m_means[y], method="oas")
-
-        # 7. Classical 40-D Astro features (Yeo-Johnson scaled): shared + per-class LW precision
-        self.astro_scaler = astro_scaler if astro_scaler is not None else AstroFeatureScaler.fit(train_astro)
-        xa = self.astro_scaler.transform(train_astro).astype(np.float64)
-        self.a_means = np.stack([xa[y == c].mean(axis=0) for c in range(self.num_classes)], axis=0)
-        self.a_prec = fit_shrinkage_precision(xa - self.a_means[y], method="lw")
-        self.a_pcc_precs = []
-        for c in range(self.num_classes):
-            sub_a = xa[y == c] - self.a_means[c]
-            self.a_pcc_precs.append(fit_shrinkage_precision(sub_a, method="lw") if len(sub_a) >= 20 else self.a_prec)
-        return self
-
-    def score(
-        self,
-        emb_final: np.ndarray,
-        emb_mid: np.ndarray,
-        astro: np.ndarray,
-        pred_cls: np.ndarray,
-    ) -> dict[str, np.ndarray]:
-        """Compute core + diagnostic strictly inductive OOD signals (HIGHER = MORE OOD)."""
-        assert self.f_means is not None and self.f_prec is not None
-        assert self.f_means_l2 is not None and self.f_prec_l2 is not None
-        assert self.f_pcc_precs is not None and self.vim_origin is not None and self.vim_basis is not None
-        assert self.m_means is not None and self.m_prec is not None
-        assert self.astro_scaler is not None and self.a_means is not None and self.a_prec is not None and self.a_pcc_precs is not None
-
-        xf = np.asarray(emb_final, dtype=np.float64)
-        xf_l2 = _l2_normalize(xf)
-        xm = np.asarray(emb_mid, dtype=np.float64)
-        xa = self.astro_scaler.transform(astro).astype(np.float64)
-        yhat = np.asarray(pred_cls, dtype=np.int64)
-        n = len(xf)
-
-        # Final block signals
-        maha_final = _maha_min_shared(xf, self.f_means, self.f_prec)
-        maha_l2_final = _maha_min_shared(xf_l2, self.f_means_l2, self.f_prec_l2)
-        pcc_sq = np.empty((n, self.num_classes), dtype=np.float64)
-        for c in range(self.num_classes):
-            diff = xf - self.f_means[c]
-            pcc_sq[:, c] = np.sum((diff @ self.f_pcc_precs[c]) * diff, axis=1)
-        maha_pcc_final = np.sqrt(np.maximum(pcc_sq.min(axis=1), 0.0))
-
-        xc = xf - self.vim_origin[None, :]
-        proj = (xc @ self.vim_basis) @ self.vim_basis.T
-        vim_resid_final = np.linalg.norm(xc - proj, axis=-1)
-
-        # Mid block signal
-        maha_mid = _maha_min_shared(xm, self.m_means, self.m_prec)
-
-        # Astro block signals: shared min-class + predicted-class per-class LW Mahalanobis
-        astro_maha = _maha_min_shared(xa, self.a_means, self.a_prec)
-        astro_pcc_sq = np.empty(n, dtype=np.float64)
-        for c in range(self.num_classes):
-            mask = yhat == c
-            if np.any(mask):
-                diff = xa[mask] - self.a_means[c]
-                astro_pcc_sq[mask] = np.sum((diff @ self.a_pcc_precs[c]) * diff, axis=1)
-        astro_maha_pcc_pred = np.sqrt(np.maximum(astro_pcc_sq, 0.0))
-
-        out = {
-            "maha_final": maha_final,
-            "maha_l2_final": maha_l2_final,
-            "maha_pcc_final": maha_pcc_final,
-            "vim_resid_final": vim_resid_final,
-            "maha_mid": maha_mid,
-            "astro_maha": astro_maha,
-            "astro_maha_pcc_pred": astro_maha_pcc_pred,
+        # 2. B_spatial4: cl2n_sh010 on hd_r1_std, hd_a180_ch, b5_r1, b5_r2_std
+        self.sp_dets = {
+            "sp_hd_r1_std": _SingleCL2NMaha(self.num_classes, self.cfg.shrink_lam_full).fit(tr_feats["hd_r1_std"], y),
+            "sp_hd_a180_ch": _SingleCL2NMaha(self.num_classes, self.cfg.shrink_lam_full).fit(tr_feats["hd_a180_ch"], y),
+            "sp_b5_r1": _SingleCL2NMaha(self.num_classes, self.cfg.shrink_lam_full).fit(tr_feats["b5_r1"], y),
+            "sp_b5_r2_std": _SingleCL2NMaha(self.num_classes, self.cfg.shrink_lam_full).fit(tr_feats["b5_r2_std"], y),
         }
 
-        # Diagnostic 2-component per-class GMM on L2(emb_final): min_{c,k} d_maha(x_l2, mu_{c,k}, Sigma_c)
-        if self.gmm_means_l2 is not None and self.gmm_precs_l2 is not None:
-            gmm_sq = np.empty((n, self.num_classes * 2), dtype=np.float64)
-            col = 0
-            for c in range(self.num_classes):
-                prec_c = self.gmm_precs_l2[c]
-                for k in range(2):
-                    diff = xf_l2 - self.gmm_means_l2[c][k]
-                    gmm_sq[:, col] = np.sum((diff @ prec_c) * diff, axis=1)
-                    col += 1
-            out["gmm_pcc_l2"] = np.sqrt(np.maximum(gmm_sq.min(axis=1), 0.0))
+        # 3. B_xmod88: Ridge CL2N(emb_final) -> scaled_astro_88d; UNNORMALIZED shrinkage Maha (lam=0.05) on residual!
+        self.astro_scaler = astro_scaler if astro_scaler is not None else AstroFeatureScaler.fit(tr_astro)
+        xa = self.astro_scaler.transform(tr_astro).astype(np.float64)
+        self.xmod_mu_f = ef.mean(axis=0)
+        ef_cl2n = _l2_normalize(ef - self.xmod_mu_f[None, :])
+        self.xmod_xmu, self.xmod_ymu, self.xmod_w = _fit_ridge(ef_cl2n, xa, alpha=self.cfg.xmod_ridge_alpha)
+        res_tr = xa - ((ef_cl2n - self.xmod_xmu[None, :]) @ self.xmod_w + self.xmod_ymu[None, :])
+        self.xmod_res_mu = res_tr.mean(axis=0)
+        self.xmod_res_prec = _fixed_shrink_precision(res_tr - self.xmod_res_mu[None, :], self.cfg.xmod_maha_lam)
 
+        # 4. B_studt: Heteroscedastic Student-t PCA-128 NLL on ReAct-CL2N(emb_final)
+        self.st_mu_f = ef_r.mean(axis=0)
+        ef_rcl2n = _l2_normalize(ef_r - self.st_mu_f[None, :])
+        self.st_pca_mu0, self.st_pca_basis = _fit_pca_basis(ef_rcl2n, self.cfg.studt_pca_k)
+        z_tr = (ef_rcl2n - self.st_pca_mu0[None, :]) @ self.st_pca_basis
+        d_st = z_tr.shape[1]
+        self.st_means = np.stack([z_tr[y == c].mean(0) for c in range(self.num_classes)], 0)
+        centered_pool = z_tr - self.st_means[y]
+        cov_pool = (centered_pool.T @ centered_pool) / float(max(len(z_tr), 1))
+        lam_bar = float(np.trace(cov_pool)) / float(d_st)
+
+        self.st_precs: list[np.ndarray] = []
+        self.st_logdets: list[float] = []
+        w_p = float(self.cfg.studt_shrink_pool)
+        for c in range(self.num_classes):
+            zc = z_tr[y == c] - self.st_means[c][None, :]
+            cov_c = (zc.T @ zc) / float(max(len(zc), 1))
+            cov_reg = (1.0 - w_p) * cov_c + w_p * cov_pool
+            cov_reg.flat[:: d_st + 1] += 1e-4 * max(lam_bar, 1e-9)
+            eigvals, eigvecs = np.linalg.eigh(cov_reg)
+            eigvals = np.maximum(eigvals, 1e-12)
+            prec_c = (eigvecs * (1.0 / eigvals)) @ eigvecs.T
+            logdet_c = float(np.sum(np.log(eigvals)))
+            self.st_precs.append(prec_c)
+            self.st_logdets.append(logdet_c)
+        return self
+
+    def score(self, feats: dict[str, np.ndarray], astro: np.ndarray) -> dict[str, np.ndarray]:
+        ef = np.asarray(feats["emb_final"], dtype=np.float64)
+        ec = np.asarray(feats["emb_ctr"], dtype=np.float64)
+        out: dict[str, np.ndarray] = {}
+
+        # 1a & 1b
+        ef_r = np.minimum(ef, self.c_hi_f[None, :])
+        ec_r = np.minimum(ec, self.c_hi_c[None, :])
+        out.update(self.react5_det.score(ef_r, ec_r))
+
+        ef_2s = np.clip(ef, self.c2_lo_f[None, :], self.c2_hi_f[None, :])
+        ec_2s = np.clip(ec, self.c2_lo_c[None, :], self.c2_hi_c[None, :])
+        out.update(self.react2s_det.score(ef_2s, ec_2s))
+
+        # 2. Spatial4
+        out["sp_hd_r1_std"] = self.sp_dets["sp_hd_r1_std"].score(feats["hd_r1_std"])
+        out["sp_hd_a180_ch"] = self.sp_dets["sp_hd_a180_ch"].score(feats["hd_a180_ch"])
+        out["sp_b5_r1"] = self.sp_dets["sp_b5_r1"].score(feats["b5_r1"])
+        out["sp_b5_r2_std"] = self.sp_dets["sp_b5_r2_std"].score(feats["b5_r2_std"])
+
+        # 3. Cross-modal 88-D residual (UNNORMALIZED Mahalanobis!)
+        xa = self.astro_scaler.transform(astro).astype(np.float64)
+        ef_cl2n = _l2_normalize(ef - self.xmod_mu_f[None, :])
+        res = xa - ((ef_cl2n - self.xmod_xmu[None, :]) @ self.xmod_w + self.xmod_ymu[None, :])
+        dr = res - self.xmod_res_mu[None, :]
+        out["xmod88"] = np.sqrt(np.maximum(np.sum((dr @ self.xmod_res_prec) * dr, axis=1), 0.0))
+
+        # 4. Heteroscedastic Student-t PCA-128 NLL
+        ef_rcl2n = _l2_normalize(ef_r - self.st_mu_f[None, :])
+        z = (ef_rcl2n - self.st_pca_mu0[None, :]) @ self.st_pca_basis
+        d_st = z.shape[1]
+        nu = float(self.cfg.studt_df)
+        nlls = np.empty((len(z), self.num_classes), dtype=np.float64)
+        for c in range(self.num_classes):
+            dz = z - self.st_means[c][None, :]
+            d2 = np.maximum(np.sum((dz @ self.st_precs[c]) * dz, axis=1), 0.0)
+            nlls[:, c] = 0.5 * self.st_logdets[c] + 0.5 * (nu + float(d_st)) * np.log1p(d2 / nu)
+        out["studt"] = nlls.min(axis=1)
         return out
 
 
-# ---------------------------------------------------------------------------
-# 3-Block Semantic Pooling Helpers (fit strictly on ID val/OOF!)
-# ---------------------------------------------------------------------------
+class DualFrozenDriftDetector:
+    """Phase 2 detector for B_frozen (Frozen Base Norm5) + UNNORMALIZED Reverse Feature Drift (B_rev_drift)."""
 
-def build_semantic_blocks(
-    per_model_id: dict[str, dict[str, np.ndarray]],
-    per_model_qry: dict[str, dict[str, np.ndarray]],
-    model_names: Sequence[str],
-    id_disagree: np.ndarray | None = None,
-    qry_disagree: np.ndarray | None = None,
-) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, RankProbitCalibrator]]:
-    """Calibrate every atomic signal via Global Rank-Probit on ID data and pool into semantic blocks.
+    def __init__(self, num_classes: int = 5, cfg: OODConfig = OODConfig()) -> None:
+        self.num_classes = int(num_classes)
+        self.cfg = cfg
 
-    Returns:
-      id_blocks:  dict with B_final, B_mid, B_astro [, B_disagree]
-      qry_blocks: dict with B_final, B_mid, B_astro [, B_disagree]
-      calibrators: dict mapping flat key -> fitted RankProbitCalibrator (for bank export)
-    """
-    cals: dict[str, RankProbitCalibrator] = {}
-    id_final_parts, qry_final_parts = [], []
-    id_mid_parts, qry_mid_parts = [], []
+    def fit(
+        self,
+        tr_base_f: np.ndarray,
+        tr_base_c: np.ndarray,
+        tr_ft_f: np.ndarray,
+        y_tr: np.ndarray,
+    ) -> "DualFrozenDriftDetector":
+        bf = np.asarray(tr_base_f, dtype=np.float64)
+        bc = np.asarray(tr_base_c, dtype=np.float64)
+        ff = np.asarray(tr_ft_f, dtype=np.float64)
+        y = np.asarray(y_tr, dtype=np.int64)
 
-    for m in model_names:
-        for s in FINAL_BLOCK_SIGNALS:
-            key = f"{m}:{s}"
-            cal = RankProbitCalibrator.fit(per_model_id[m][s])
-            cals[key] = cal
-            id_final_parts.append(cal.transform(per_model_id[m][s]))
-            qry_final_parts.append(cal.transform(per_model_qry[m][s]))
-        for s in MID_BLOCK_SIGNALS:
-            key = f"{m}:{s}"
-            cal = RankProbitCalibrator.fit(per_model_id[m][s])
-            cals[key] = cal
-            id_mid_parts.append(cal.transform(per_model_id[m][s]))
-            qry_mid_parts.append(cal.transform(per_model_qry[m][s]))
+        self.frozen_det = _Norm5Det(self.num_classes, self.cfg, prefix="frz_").fit(bf, bc, y)
 
-    # Astro block is shared across models (depends only on image + ensemble predicted class y_hat)
-    m0 = model_names[0]
-    id_astro_parts, qry_astro_parts = [], []
-    for s in ASTRO_BLOCK_SIGNALS:
-        cal = RankProbitCalibrator.fit(per_model_id[m0][s])
-        cals[s] = cal
-        id_astro_parts.append(cal.transform(per_model_id[m0][s]))
-        qry_astro_parts.append(cal.transform(per_model_qry[m0][s]))
+        # Unnormalized Reverse Feature-Drift: Ridge CL2N(phi_ft) -> CL2N(phi_base)
+        self.mu_ft = ff.mean(axis=0)
+        self.mu_base = bf.mean(axis=0)
+        u_ft = _l2_normalize(ff - self.mu_ft[None, :])
+        u_base = _l2_normalize(bf - self.mu_base[None, :])
+        self.rev_xmu, self.rev_ymu, self.rev_w = _fit_ridge(u_ft, u_base, alpha=self.cfg.rev_drift_ridge_alpha)
+        r_tr = u_base - ((u_ft - self.rev_xmu[None, :]) @ self.rev_w + self.rev_ymu[None, :])
+        # CRITICAL: DO NOT L2-normalize r_tr! Score UNNORMALIZED shrinkage Maha (lam=0.10)!
+        self.rev_res_mu = r_tr.mean(axis=0)
+        self.rev_res_prec = _fixed_shrink_precision(r_tr - self.rev_res_mu[None, :], self.cfg.rev_drift_maha_lam)
+        return self
 
-    id_blocks = {
-        "B_final": np.mean(id_final_parts, axis=0),
-        "B_mid": np.mean(id_mid_parts, axis=0),
-        "B_astro": np.mean(id_astro_parts, axis=0),
+    def score(self, base_f: np.ndarray, base_c: np.ndarray, ft_f: np.ndarray) -> dict[str, np.ndarray]:
+        bf = np.asarray(base_f, dtype=np.float64)
+        bc = np.asarray(base_c, dtype=np.float64)
+        ff = np.asarray(ft_f, dtype=np.float64)
+        out = self.frozen_det.score(bf, bc)
+
+        u_ft = _l2_normalize(ff - self.mu_ft[None, :])
+        u_base = _l2_normalize(bf - self.mu_base[None, :])
+        r_rev = u_base - ((u_ft - self.rev_xmu[None, :]) @ self.rev_w + self.rev_ymu[None, :])
+        dr = r_rev - self.rev_res_mu[None, :]
+        out["rev_drift"] = np.sqrt(np.maximum(np.sum((dr @ self.rev_res_prec) * dr, axis=1), 0.0))
+        return out
+
+
+def combine_blocks(cal_s: dict[str, np.ndarray], is_dual: bool) -> dict[str, np.ndarray]:
+    b_react5 = np.mean([cal_s[k] for k in REACT5_SIGNALS], axis=0)
+    b_react5_2s = np.mean([cal_s[k] for k in REACT5_2SIDE_SIGNALS], axis=0)
+    b_spatial4 = np.mean([cal_s[k] for k in SPATIAL4_SIGNALS], axis=0)
+    b_xmod88 = cal_s["xmod88"]
+    b_studt = cal_s["studt"]
+    s_v4 = 0.50 * b_react5 + 0.15 * b_spatial4 + 0.15 * b_xmod88 + 0.20 * b_studt
+
+    out = {
+        "B_react5": b_react5,
+        "B_react5_2side": b_react5_2s,
+        "B_spatial4": b_spatial4,
+        "B_xmod88": b_xmod88,
+        "B_studt": b_studt,
+        "S_v4": s_v4,
     }
-    qry_blocks = {
-        "B_final": np.mean(qry_final_parts, axis=0),
-        "B_mid": np.mean(qry_mid_parts, axis=0),
-        "B_astro": np.mean(qry_astro_parts, axis=0),
-    }
-
-    if len(model_names) >= 2 and id_disagree is not None and qry_disagree is not None:
-        cal_d = RankProbitCalibrator.fit(id_disagree)
-        cals["ens_jsd_cal"] = cal_d
-        id_blocks["B_disagree"] = cal_d.transform(id_disagree)
-        qry_blocks["B_disagree"] = cal_d.transform(qry_disagree)
-
-    return id_blocks, qry_blocks, cals
+    if is_dual:
+        b_frozen = np.mean([cal_s[k] for k in FROZEN5_SIGNALS], axis=0)
+        b_rev = cal_s["rev_drift"]
+        b_jsd = cal_s["ens_jsd"]
+        s_dual_core = 0.55 * b_react5 + 0.20 * b_frozen + 0.25 * b_rev
+        s_dual_master = (
+            0.35 * b_react5
+            + 0.15 * b_frozen
+            + 0.15 * b_rev
+            + 0.10 * b_spatial4
+            + 0.10 * b_xmod88
+            + 0.10 * b_studt
+            + 0.05 * b_jsd
+        )
+        out.update({
+            "B_frozen": b_frozen,
+            "B_rev_drift": b_rev,
+            "ens_jsd": b_jsd,
+            "S_dual_core": s_dual_core,
+            "S_dual_master": s_dual_master,
+        })
+    return out
 
 
 # ---------------------------------------------------------------------------
-# Exact U × K Metric & Robust Constrained Block LOCO Optimizer
+# Exact Per-Class U x K Simulator at pi = 0.302 (plus pooled diagnostic)
 # ---------------------------------------------------------------------------
 
-def compute_u_k_score(y_true: np.ndarray, y_pred: np.ndarray, num_known_classes: int) -> dict[str, float]:
-    unk = int(num_known_classes)
-    u_f1 = float(f1_score(y_true == unk, y_pred == unk, zero_division=0))
-    k_f1 = float(f1_score(y_true, y_pred, labels=list(range(num_known_classes)), average="macro", zero_division=0))
-    return {"U": u_f1, "K": k_f1, "score": u_f1 * k_f1}
-
-
-def compute_weighted_u_k_at_prior(
-    id_scores: np.ndarray,
-    ood_scores: np.ndarray,
-    id_preds: np.ndarray,
-    id_labels: np.ndarray,
-    ood_preds: np.ndarray,
-    threshold: float,
-    num_known_classes: int,
-    ood_prior: float = 0.28,
-) -> dict[str, float]:
-    n_id, n_ood = len(id_scores), len(ood_scores)
-    if n_id == 0 or n_ood == 0:
-        return {"U": 0.0, "K": 0.0, "score": 0.0, "ood_recall": 0.0, "id_accept_rate": 0.0}
-    w_id = (1.0 - float(ood_prior)) / float(n_id)
-    w_ood = float(ood_prior) / float(n_ood)
-
-    id_unk = id_scores > threshold
-    ood_unk = ood_scores > threshold
-
-    tp_u = w_ood * float(np.sum(ood_unk))
-    fp_u = w_id * float(np.sum(id_unk))
-    fn_u = w_ood * float(np.sum(~ood_unk))
-    u_f1 = (2.0 * tp_u / (2.0 * tp_u + fp_u + fn_u)) if (2.0 * tp_u + fp_u + fn_u) > 0 else 0.0
-
-    id_osr = np.where(id_unk, num_known_classes, id_preds)
-    ood_osr = np.where(ood_unk, num_known_classes, ood_preds)
-    f1s = []
-    for c in range(num_known_classes):
-        tp = w_id * float(np.sum((id_labels == c) & (id_osr == c)))
-        fn = w_id * float(np.sum((id_labels == c) & (id_osr != c)))
-        fp = w_id * float(np.sum((id_labels != c) & (id_osr == c))) + w_ood * float(np.sum(ood_osr == c))
-        denom = 2.0 * tp + fp + fn
-        f1s.append((2.0 * tp / denom) if denom > 0 else 0.0)
-    k_f1 = float(np.mean(f1s))
-    return {
-        "U": float(u_f1),
-        "K": float(k_f1),
-        "score": float(u_f1 * k_f1),
-        "ood_recall": float(np.mean(ood_unk)),
-        "id_accept_rate": float(np.mean(~id_unk)),
-    }
-
-
-def estimate_implied_u_k_from_tail(
+def simulate_per_class_uk(
+    val_y: np.ndarray,
+    val_preds: np.ndarray,
     val_scores: np.ndarray,
+    test_preds: np.ndarray,
     test_scores: np.ndarray,
     id_quantile: float,
-    ood_prior: float,
-    closed_acc: float = 0.98,
-) -> dict[str, float]:
-    tau = float(np.quantile(val_scores, id_quantile))
-    fpr_id = float(np.mean(val_scores > tau))
-    pred_unk = float(np.mean(test_scores > tau))
-    tpr_ood = float(np.clip((pred_unk - (1.0 - ood_prior) * fpr_id) / max(ood_prior, 1e-6), 0.0, 1.0))
-    tp_u = ood_prior * tpr_ood
-    fp_u = (1.0 - ood_prior) * fpr_id
-    fn_u = ood_prior * (1.0 - tpr_ood)
+    ood_prior: float = 0.302,
+    use_smoothed_tau: bool = True,
+) -> dict[str, Any]:
+    """Exact per-class U x K simulator accounting for per-class val FPR, confusion matrix, and test unknown absorption."""
+    tau = smoothed_val_quantile(val_scores, id_quantile) if use_smoothed_tau else float(np.quantile(val_scores, id_quantile))
+    n_cls = len(KNOWN_CLASSES)
+    pi = float(ood_prior)
+    p_known = 1.0 - pi
+    p_c = p_known / float(n_cls)
+
+    fpr = float(np.mean(val_scores > tau))
+    r_test = float(np.mean(test_scores > tau))
+    tp_u = max(r_test - p_known * fpr, 0.0)
+    fp_u = p_known * fpr
+    fn_u = max(pi - tp_u, 0.0)
     u_f1 = 2.0 * tp_u / max(2.0 * tp_u + fp_u + fn_u, 1e-12)
-    tp_k = (1.0 - ood_prior) * (1.0 - fpr_id) * closed_acc
-    fn_k = (1.0 - ood_prior) * (1.0 - (1.0 - fpr_id) * closed_acc)
-    fp_k = (1.0 - ood_prior) * (1.0 - fpr_id) * (1.0 - closed_acc) + ood_prior * (1.0 - tpr_ood)
-    k_f1 = 2.0 * tp_k / max(2.0 * tp_k + fp_k + fn_k, 1e-12)
-    return {"q": id_quantile, "pred_unk": pred_unk, "tpr_ood": tpr_ood, "U": u_f1, "K": k_f1, "score": u_f1 * k_f1}
 
+    val_acc_m = val_scores <= tau
+    test_acc_m = test_scores <= tau
+    tp_cs = np.zeros(n_cls, dtype=np.float64)
+    fn_cs = np.zeros(n_cls, dtype=np.float64)
+    fp_known_cs = np.zeros(n_cls, dtype=np.float64)
+    id_acc_pred_cs = np.zeros(n_cls, dtype=np.float64)
+    test_acc_pred_cs = np.zeros(n_cls, dtype=np.float64)
+    val_fpr_cs = np.zeros(n_cls, dtype=np.float64)
 
-def evaluate_loco_fold(
-    id_scores: np.ndarray,
-    ood_scores: np.ndarray,
-    id_preds: np.ndarray,
-    id_labels: np.ndarray,
-    ood_preds: np.ndarray,
-    num_known_classes: int,
-    priors: Sequence[float] = (0.26, 0.28, 0.30, 0.32),
-    q_min: float = 0.86,
-    q_max: float = 0.93,
-) -> dict[str, float]:
-    y_bin = np.concatenate([np.zeros(len(id_scores)), np.ones(len(ood_scores))])
-    auroc = float(roc_auc_score(y_bin, np.concatenate([id_scores, ood_scores])))
-    tau95 = float(np.quantile(id_scores, 0.95))
-    fpr95 = float(np.mean(ood_scores <= tau95))
-    closed_acc = float(np.mean(id_preds == id_labels))
+    for c in range(n_cls):
+        m_true = val_y == c
+        val_fpr_cs[c] = float(np.mean(val_scores[m_true] > tau))
+        tp_cs[c] = p_c * float(np.mean((val_preds[m_true] == c) & val_acc_m[m_true]))
+        fn_cs[c] = p_c - tp_cs[c]
+        test_acc_pred_cs[c] = float(np.mean((test_preds == c) & test_acc_m))
+        for j in range(n_cls):
+            if j == c:
+                continue
+            m_j = val_y == j
+            fp_known_cs[c] += p_c * float(np.mean((val_preds[m_j] == c) & val_acc_m[m_j]))
+        id_acc_pred_cs[c] = tp_cs[c] + fp_known_cs[c]
 
-    q_grid = np.linspace(q_min, q_max, 15)
-    best_sc, best_q, best_ref = -1.0, 0.88, {}
-    ref_p = min(priors, key=lambda x: abs(x - 0.28))
-    for q in q_grid:
-        tau = float(np.quantile(id_scores, q))
-        res = {
-            p: compute_weighted_u_k_at_prior(id_scores, ood_scores, id_preds, id_labels, ood_preds, tau, num_known_classes, p)
-            for p in priors
-        }
-        msc = float(np.mean([r["score"] for r in res.values()]))
-        if msc > best_sc:
-            best_sc, best_q, best_ref = msc, float(q), res[ref_p]
+    excess = np.maximum(test_acc_pred_cs - id_acc_pred_cs, 0.0)
+    if excess.sum() > 1e-12:
+        fp_unk_cs = fn_u * (excess / excess.sum())
+    else:
+        fp_unk_cs = np.full(n_cls, fn_u / float(n_cls), dtype=np.float64)
+
+    f1_cs = np.array(
+        [2.0 * tp_cs[c] / max(2.0 * tp_cs[c] + fp_known_cs[c] + fp_unk_cs[c] + fn_cs[c], 1e-12) for c in range(n_cls)],
+        dtype=np.float64,
+    )
+    k_f1 = float(f1_cs.mean())
     return {
-        "closed_acc": closed_acc,
-        "auroc": auroc,
-        "fpr95": fpr95,
-        "best_multi_prior_score": best_sc,
-        "best_id_quantile": best_q,
-        "U_ref": best_ref["U"],
-        "K_ref": best_ref["K"],
+        "tau": tau,
+        "fpr": fpr,
+        "test_unk_rate": r_test,
+        "U": u_f1,
+        "K": k_f1,
+        "score": u_f1 * k_f1,
+        "per_class_f1": f1_cs.tolist(),
+        "val_fpr_pct": (val_fpr_cs * 100.0).tolist(),
     }
 
 
-def optimize_loco_block_fusion(
-    fold_blocks: list[tuple[dict[str, np.ndarray], dict[str, np.ndarray]]],
-    fold_meta: list[dict[str, Any]],
-    num_known_classes: int = 4,
-    cfg: OODConfig = OODConfig(),
-    agg_mode: str = "trimmed_mean",  # "median" or "trimmed_mean" (drops worst 1 fold to resist single pathological fold)
-) -> tuple[dict[str, float], float, dict[str, float]]:
-    """Deterministic constrained simplex grid search over semantic block weights (2-3 DOF).
-
-    Inductive constraints:
-      w_final >= 0.70, w_mid <= 0.15, w_astro <= 0.15 [, w_disagree <= 0.15], sum(w) == 1.
-      q in [0.86, 0.93], priors = (0.26, 0.28, 0.30, 0.32).
-    """
-    has_dis = "B_disagree" in fold_blocks[0][0]
-    step = 0.025
-    w_mid_grid = np.round(np.arange(0.0, cfg.max_w_mid + 1e-9, step), 4)
-    w_ast_grid = np.round(np.arange(0.0, cfg.max_w_astro + 1e-9, step), 4)
-    w_dis_grid = np.round(np.arange(0.0, cfg.max_w_disagree + 1e-9, step), 4) if has_dis else np.array([0.0])
-    q_grid = np.round(np.linspace(cfg.q_min, cfg.q_max, 15), 4)
-
-    candidates: list[dict[str, float]] = []
-    for wm in w_mid_grid:
-        for wa in w_ast_grid:
-            for wd in w_dis_grid:
-                wf = round(1.0 - float(wm) - float(wa) - float(wd), 4)
-                if wf >= cfg.min_w_final - 1e-6:
-                    w = {"B_final": wf, "B_mid": float(wm), "B_astro": float(wa)}
-                    if has_dis:
-                        w["B_disagree"] = float(wd)
-                    candidates.append(w)
-
-    def _agg(vals: list[float]) -> float:
-        arr = np.sort(np.asarray(vals, dtype=np.float64))
-        if agg_mode == "median":
-            return float(np.median(arr))
-        # Trimmed mean dropping worst 1 fold (4 of 5 folds)
-        return float(np.mean(arr[1:])) if len(arr) >= 3 else float(np.mean(arr))
-
-    best_obj = -1.0
-    best_mean = -1.0
-    best_med = -1.0
-    best_auc = -1.0
-    best_q = 0.88
-    best_w = candidates[0]
-
-    for w in candidates:
-        fold_s = []
-        aucs = []
-        for f_idx, (id_b, ood_b) in enumerate(fold_blocks):
-            si = sum(w[k] * id_b[k] for k in w)
-            so = sum(w[k] * ood_b[k] for k in w)
-            aucs.append(float(roc_auc_score(np.r_[np.zeros(len(si)), np.ones(len(so))], np.r_[si, so])))
-            fold_s.append((si, so))
-        mean_auc = float(np.mean(aucs))
-
-        for q in q_grid:
-            per_fold_uk = []
-            for f_idx, (si, so) in enumerate(fold_s):
-                fm = fold_meta[f_idx]
-                tau = float(np.quantile(si, q))
-                sc = float(np.mean([
-                    compute_weighted_u_k_at_prior(
-                        si, so, fm["id_preds"], fm["id_labels"], fm["ood_preds"], tau, num_known_classes, p
-                    )["score"]
-                    for p in cfg.priors
-                ]))
-                per_fold_uk.append(sc)
-            obj = _agg(per_fold_uk)
-            if obj > best_obj + 1e-6 or (abs(obj - best_obj) <= 1e-6 and mean_auc > best_auc):
-                best_obj = obj
-                best_mean = float(np.mean(per_fold_uk))
-                best_med = float(np.median(per_fold_uk))
-                best_auc = mean_auc
-                best_q = float(q)
-                best_w = dict(w)
-
-    summary = {
-        "agg_mode": agg_mode,
-        "robust_multi_prior_score": best_obj,
-        "median_multi_prior_score": best_med,
-        "mean_multi_prior_score": best_mean,
-        "mean_auroc": best_auc,
-        "best_id_quantile": best_q,
-    }
-    return best_w, best_q, summary
-
-
 # ---------------------------------------------------------------------------
-# Exempt Feature Bank Serialization (`weights/*bank*.safetensors`)
+# Save & Load Exempt Banks (Phase 1 v4_master + Phase 2 v4_dual_5fold)
 # ---------------------------------------------------------------------------
 
-def save_train_bank(
+def fit_and_save_v4_master_bank(
     bank_path: Path,
     run_name: str,
-    model_names: Sequence[str],
-    train_labels: np.ndarray,
-    train_astro: np.ndarray,
-    astro_scaler: AstroFeatureScaler,
-    per_model_bank: dict[str, dict[str, np.ndarray]],
-    temperatures: dict[str, float],
-    block_weights: dict[str, float],
-    calibrators: dict[str, RankProbitCalibrator],
-    id_quantile: float,
-    tau: float,
-    model_weights: dict[str, float] | None = None,
-) -> None:
-    """Save exempt training bank + Yeo-Johnson scaler + 3-Block Rank-Probit knots to .safetensors."""
+    model_filename: str,
+    tr_ext: dict[str, np.ndarray],
+    va_ext: dict[str, np.ndarray],
+    y_tr: np.ndarray,
+    y_va: np.ndarray,
+    tr_astro: np.ndarray,
+    va_astro: np.ndarray,
+    cfg: OODConfig = OODConfig(),
+) -> dict[str, Any]:
+    temp = fit_temperature(va_ext["logits"], y_va)
+    astro_scaler = AstroFeatureScaler.fit(tr_astro)
+    det = V4MasterDetector(len(KNOWN_CLASSES), cfg).fit(tr_ext, tr_astro, y_tr, astro_scaler=astro_scaler)
+    va_raw = det.score(va_ext, va_astro)
+
+    calibrators = {k: RankProbitCalibrator.fit(v) for k, v in va_raw.items()}
+    va_cal = {k: calibrators[k].transform(v) for k, v in va_raw.items()}
+    va_blocks = combine_blocks(va_cal, is_dual=False)
+    tau = smoothed_val_quantile(va_blocks["S_v4"], cfg.default_id_quantile)
+
     tensors: dict[str, np.ndarray] = {
-        "train_labels": np.asarray(train_labels, dtype=np.int64),
-        "train_astro": np.asarray(train_astro, dtype=np.float32),
-        **astro_scaler.to_tensors(),
-        "id_quantile": np.array([id_quantile], dtype=np.float32),
+        "train_emb_final": tr_ext["emb_final"].astype(np.float32),
+        "train_emb_ctr": tr_ext["emb_ctr"].astype(np.float32),
+        "train_hd_r1_std": tr_ext["hd_r1_std"].astype(np.float32),
+        "train_hd_a180_ch": tr_ext["hd_a180_ch"].astype(np.float32),
+        "train_b5_r1": tr_ext["b5_r1"].astype(np.float32),
+        "train_b5_r2_std": tr_ext["b5_r2_std"].astype(np.float32),
+        "train_labels": np.asarray(y_tr, dtype=np.int64),
+        "train_astro": np.asarray(tr_astro, dtype=np.float32),
+        "temperatures": np.array([temp], dtype=np.float32),
         "tau": np.array([tau], dtype=np.float32),
     }
+    for k, v in astro_scaler.to_tensors().items():
+        tensors[f"astro_scaler__{k}"] = v
+    for k, cal in calibrators.items():
+        tensors[f"cal__{k}__gx"] = cal.grid_x
+        tensors[f"cal__{k}__gz"] = cal.grid_z
+        tensors[f"cal__{k}__meta"] = cal.to_meta_vec()
 
-    for idx, mname in enumerate(model_names):
-        b = per_model_bank[mname]
-        tensors[f"m{idx}_emb_final"] = np.asarray(b["emb_final"], dtype=np.float32)
-        tensors[f"m{idx}_emb_mid"] = np.asarray(b["emb_mid"], dtype=np.float32)
-        tensors[f"m{idx}_temperature"] = np.array([temperatures[mname]], dtype=np.float32)
-        mw = 1.0 / len(model_names) if model_weights is None else float(model_weights.get(mname, 1.0))
-        tensors[f"m{idx}_weight"] = np.array([mw], dtype=np.float32)
-
-    blk_keys = sorted(block_weights.keys())
-    for b_idx, bk in enumerate(blk_keys):
-        tensors[f"blk_{b_idx}_weight"] = np.array([float(block_weights[bk])], dtype=np.float32)
-
-    cal_keys = sorted(calibrators.keys())
-    for c_idx, ck in enumerate(cal_keys):
-        cal = calibrators[ck]
-        tensors[f"cal_{c_idx}_grid_x"] = cal.grid_x
-        tensors[f"cal_{c_idx}_grid_z"] = cal.grid_z
-        tensors[f"cal_{c_idx}_meta"] = cal.to_meta_vec()
-
-    metadata = {
-        "schema": "v4_3block",
-        "run_name": str(run_name),
-        "model_names": ",".join(model_names),
-        "block_keys": ",".join(blk_keys),
-        "cal_keys": ",".join(cal_keys),
-        "known_classes": ",".join(KNOWN_CLASSES),
-    }
     bank_path.parent.mkdir(parents=True, exist_ok=True)
-    save_safetensors_np(tensors, str(bank_path), metadata=metadata)
+    save_safetensors_np(
+        tensors,
+        str(bank_path),
+        metadata={"mode": "v4_master", "run_name": run_name, "model_filename": model_filename, "active_fusion": "S_v4"},
+    )
+    return {"temperature": temp, "tau": tau, "va_blocks": va_blocks, "va_cal": va_cal}
 
 
-class InferenceOODEngine:
-    """Strictly per-sample inductive 3-block OOD engine rebuilt in memory from `train_bank.safetensors`."""
+def fit_and_save_v4_dual_5fold_bank(
+    bank_path: Path,
+    run_name: str,
+    model_filename: str,
+    oof_feats: dict[str, np.ndarray],
+    base_feats: dict[str, np.ndarray],
+    oof_raw: dict[str, np.ndarray],
+    all_labels: np.ndarray,
+    all_astro: np.ndarray,
+    fold_temps: list[float],
+    cfg: OODConfig = OODConfig(),
+) -> dict[str, Any]:
+    """Fit Rank-Probit calibrators on ALL N=10,000 exact OOF raw scores & full 10,000-sample inductive bank."""
+    calibrators = {k: RankProbitCalibrator.fit(v) for k, v in oof_raw.items()}
+    oof_cal = {k: calibrators[k].transform(v) for k, v in oof_raw.items()}
+    oof_blocks = combine_blocks(oof_cal, is_dual=True)
+
+    tau_core = smoothed_val_quantile(oof_blocks["S_dual_core"], cfg.default_id_quantile)
+    tau_master = smoothed_val_quantile(oof_blocks["S_dual_master"], cfg.default_id_quantile)
+    astro_scaler = AstroFeatureScaler.fit(all_astro)
+
+    tensors: dict[str, np.ndarray] = {
+        "train_emb_final": oof_feats["emb_final"].astype(np.float32),
+        "train_emb_ctr": oof_feats["emb_ctr"].astype(np.float32),
+        "train_hd_r1_std": oof_feats["hd_r1_std"].astype(np.float32),
+        "train_hd_a180_ch": oof_feats["hd_a180_ch"].astype(np.float32),
+        "train_b5_r1": oof_feats["b5_r1"].astype(np.float32),
+        "train_b5_r2_std": oof_feats["b5_r2_std"].astype(np.float32),
+        "train_base_final": base_feats["emb_final"].astype(np.float32),
+        "train_base_ctr": base_feats["emb_ctr"].astype(np.float32),
+        "train_labels": np.asarray(all_labels, dtype=np.int64),
+        "train_astro": np.asarray(all_astro, dtype=np.float32),
+        "temperatures": np.asarray(fold_temps, dtype=np.float32),
+        "tau": np.array([tau_master], dtype=np.float32),
+        "tau_core": np.array([tau_core], dtype=np.float32),
+        "tau_master": np.array([tau_master], dtype=np.float32),
+    }
+    for k, v in astro_scaler.to_tensors().items():
+        tensors[f"astro_scaler__{k}"] = v
+    for k, cal in calibrators.items():
+        tensors[f"cal__{k}__gx"] = cal.grid_x
+        tensors[f"cal__{k}__gz"] = cal.grid_z
+        tensors[f"cal__{k}__meta"] = cal.to_meta_vec()
+
+    bank_path.parent.mkdir(parents=True, exist_ok=True)
+    save_safetensors_np(
+        tensors,
+        str(bank_path),
+        metadata={
+            "mode": "v4_dual_5fold",
+            "run_name": run_name,
+            "model_filename": model_filename,
+            "active_fusion": "S_dual_master",
+        },
+    )
+    return {
+        "temperatures": fold_temps,
+        "tau_core": tau_core,
+        "tau_master": tau_master,
+        "oof_blocks": oof_blocks,
+        "oof_cal": oof_cal,
+    }
+
+
+class V4InferenceEngine:
+    """Strictly per-sample inductive inference engine for Phase 1 (v4_master) OR Phase 2 (v4_dual_5fold)."""
 
     def __init__(self, bank_path: Path, cfg: OODConfig = OODConfig()) -> None:
-        from safetensors import safe_open
-
+        self.bank_path = Path(bank_path)
         self.cfg = cfg
-        with safe_open(str(bank_path), framework="numpy") as f:
+        with safe_open(str(self.bank_path), framework="numpy") as f:
             meta = f.metadata() or {}
-        tensors = load_safetensors_np(str(bank_path))
+        raw = load_safetensors_np(str(self.bank_path))
 
-        self.run_name: str = meta["run_name"]
-        self.model_names: list[str] = [x for x in meta["model_names"].split(",") if x]
-        self.block_keys: list[str] = [x for x in meta["block_keys"].split(",") if x]
-        self.cal_keys: list[str] = [x for x in meta["cal_keys"].split(",") if x]
-        self.id_quantile: float = float(tensors["id_quantile"][0])
-        self.tau: float = float(tensors["tau"][0])
-
-        train_labels = tensors["train_labels"]
-        train_astro = tensors["train_astro"]
-        astro_scaler = AstroFeatureScaler.from_tensors(tensors)
-
-        self.detectors: dict[str, CompactOODDetector] = {}
-        self.temperatures: dict[str, float] = {}
-        self.model_weights: dict[str, float] = {}
-        for idx, mname in enumerate(self.model_names):
-            det = CompactOODDetector(num_classes=len(KNOWN_CLASSES), cfg=cfg, fit_gmm=False).fit(
-                train_emb_final=tensors[f"m{idx}_emb_final"],
-                train_emb_mid=tensors[f"m{idx}_emb_mid"],
-                train_labels=train_labels,
-                train_astro=train_astro,
-                astro_scaler=astro_scaler,
-            )
-            self.detectors[mname] = det
-            self.temperatures[mname] = float(tensors[f"m{idx}_temperature"][0])
-            self.model_weights[mname] = float(tensors[f"m{idx}_weight"][0])
-
-        self.block_weights: dict[str, float] = {
-            bk: float(tensors[f"blk_{b_idx}_weight"][0]) for b_idx, bk in enumerate(self.block_keys)
+        self.mode = meta["mode"]  # "v4_master" or "v4_dual_5fold"
+        self.is_dual = self.mode == "v4_dual_5fold"
+        self.run_name = meta.get("run_name", self.mode)
+        self.model_filename = meta["model_filename"]
+        self.active_fusion = meta.get("active_fusion", "S_dual_master" if self.is_dual else "S_v4")
+        self.temperatures = [float(t) for t in raw["temperatures"].tolist()]
+        self.tau = float(raw["tau"][0])
+        self.taus = {
+            "S_v4": float(raw["tau"][0]),
+            "S_dual_core": float(raw["tau_core"][0]) if "tau_core" in raw else float(raw["tau"][0]),
+            "S_dual_master": float(raw["tau_master"][0]) if "tau_master" in raw else float(raw["tau"][0]),
         }
-        self.calibrators: dict[str, RankProbitCalibrator] = {
-            ck: RankProbitCalibrator.from_tensors(
-                tensors[f"cal_{c_idx}_grid_x"],
-                tensors[f"cal_{c_idx}_grid_z"],
-                tensors[f"cal_{c_idx}_meta"],
+
+        tr_feats = {
+            "emb_final": raw["train_emb_final"],
+            "emb_ctr": raw["train_emb_ctr"],
+            "hd_r1_std": raw["train_hd_r1_std"],
+            "hd_a180_ch": raw["train_hd_a180_ch"],
+            "b5_r1": raw["train_b5_r1"],
+            "b5_r2_std": raw["train_b5_r2_std"],
+        }
+        y_tr = raw["train_labels"].astype(np.int64)
+        scaler_dict = {k[len("astro_scaler__"):]: v for k, v in raw.items() if k.startswith("astro_scaler__")}
+        astro_scaler = AstroFeatureScaler.from_tensors(scaler_dict)
+        self.v4_det = V4MasterDetector(len(KNOWN_CLASSES), self.cfg).fit(
+            tr_feats, raw["train_astro"], y_tr, astro_scaler=astro_scaler
+        )
+
+        self.dual_det: DualFrozenDriftDetector | None = None
+        if self.is_dual:
+            self.dual_det = DualFrozenDriftDetector(len(KNOWN_CLASSES), self.cfg).fit(
+                raw["train_base_final"], raw["train_base_ctr"], raw["train_emb_final"], y_tr
             )
-            for c_idx, ck in enumerate(self.cal_keys)
+
+        sig_list = V4_DUAL_SIGNALS if self.is_dual else V4_MASTER_SIGNALS
+        self.calibrators = {
+            k: RankProbitCalibrator.from_tensors(raw[f"cal__{k}__gx"], raw[f"cal__{k}__gz"], raw[f"cal__{k}__meta"])
+            for k in sig_list
         }
 
     def score_batch(
         self,
-        per_model_outputs: dict[str, dict[str, np.ndarray]],
-        astro_batch: np.ndarray,
-        tau_override: float | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Strictly per-sample inductive inference returning (pred_cls_idx, fused_ood_score, is_unknown)."""
-        mw_sum = sum(self.model_weights[m] for m in self.model_names)
-        probs_unweighted = [softmax_np(per_model_outputs[m]["logits"], self.temperatures[m]) for m in self.model_names]
-        ens_probs = sum((self.model_weights[m] / mw_sum) * p for m, p in zip(self.model_names, probs_unweighted))
-        pred_cls = ens_probs.argmax(axis=-1)
+        feats: dict[str, np.ndarray],
+        astro: np.ndarray,
+        base_feats: dict[str, np.ndarray] | None = None,
+        fold_logits: list[np.ndarray] | None = None,
+        fusion_name: str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
+        raw_s = self.v4_det.score(feats, astro)
+        if self.is_dual:
+            assert self.dual_det is not None and base_feats is not None and fold_logits is not None
+            raw_s.update(self.dual_det.score(base_feats["emb_final"], base_feats["emb_ctr"], feats["emb_final"]))
+            probs_list = [softmax_np(lg, t) for lg, t in zip(fold_logits, self.temperatures)]
+            ens_probs = np.mean(probs_list, axis=0)
+            pred_cls = ens_probs.argmax(axis=-1).astype(np.int64)
+            raw_s["ens_jsd"] = cross_model_jsd(probs_list)
+        else:
+            pred_cls = feats["logits"].argmax(axis=-1).astype(np.int64)
 
-        raw_by_m = {
-            m: self.detectors[m].score(per_model_outputs[m]["emb_final"], per_model_outputs[m]["emb_mid"], astro_batch, pred_cls)
-            for m in self.model_names
-        }
-
-        final_parts, mid_parts = [], []
-        for m in self.model_names:
-            for s in FINAL_BLOCK_SIGNALS:
-                final_parts.append(self.calibrators[f"{m}:{s}"].transform(raw_by_m[m][s]))
-            for s in MID_BLOCK_SIGNALS:
-                mid_parts.append(self.calibrators[f"{m}:{s}"].transform(raw_by_m[m][s]))
-
-        m0 = self.model_names[0]
-        astro_parts = [self.calibrators[s].transform(raw_by_m[m0][s]) for s in ASTRO_BLOCK_SIGNALS]
-
-        blocks = {
-            "B_final": np.mean(final_parts, axis=0),
-            "B_mid": np.mean(mid_parts, axis=0),
-            "B_astro": np.mean(astro_parts, axis=0),
-        }
-        if "B_disagree" in self.block_weights and len(self.model_names) >= 2 and "ens_jsd_cal" in self.calibrators:
-            blocks["B_disagree"] = self.calibrators["ens_jsd_cal"].transform(cross_model_disagreement(probs_unweighted))
-
-        fused = np.zeros(len(pred_cls), dtype=np.float64)
-        used_w = 0.0
-        for bk, bw in self.block_weights.items():
-            if bw > 0.0 and bk in blocks:
-                fused += bw * blocks[bk]
-                used_w += bw
-        fused /= max(used_w, 1e-12)
-
-        thr = self.tau if tau_override is None else float(tau_override)
-        return pred_cls, fused, fused > thr
+        cal_s = {k: self.calibrators[k].transform(v) for k, v in raw_s.items()}
+        blocks = combine_blocks(cal_s, is_dual=self.is_dual)
+        fn = fusion_name if fusion_name is not None else self.active_fusion
+        return pred_cls, blocks[fn], cal_s, blocks
 
 
 def run_ood_sign_assertions() -> None:
-    """Automated unit test verifying HIGHER = MORE OOD across all core + diagnostic signals."""
     rng = np.random.default_rng(7)
-    k_cls, df, dm, da, n_per = 5, 48, 32, 40, 80
-    cf, cm, ca = np.zeros((k_cls, df)), np.zeros((k_cls, dm)), np.zeros((k_cls, da))
-    for c in range(k_cls):
-        cf[c, c * 4 : (c + 1) * 4] = 5.0
-        cm[c, c * 3 : (c + 1) * 3] = 4.0
-        ca[c, c * 4 : (c + 1) * 4] = 3.0
+    n_tr, d, da = 400, 64, 16
+    y = rng.integers(0, 5, size=n_tr)
+    centers = rng.normal(0.0, 4.0, size=(5, d))
+    tr_f = centers[y] + rng.normal(0.0, 0.3, size=(n_tr, d))
+    id_f = centers[rng.integers(0, 5, size=100)] + rng.normal(0.0, 0.3, size=(100, d))
+    ood_f = rng.normal(0.0, 5.0, size=(100, d))
 
-    tr_f = np.concatenate([cf[c] + rng.normal(0, 0.3, (n_per, df)) * np.r_[np.ones(20), np.full(df - 20, 0.05)] for c in range(k_cls)])
-    tr_m = np.concatenate([cm[c] + rng.normal(0, 0.3, (n_per, dm)) for c in range(k_cls)])
-    tr_a = np.concatenate([ca[c] + rng.normal(0, 0.4, (n_per, da)) for c in range(k_cls)])
-    tr_y = np.repeat(np.arange(k_cls), n_per)
+    w_true = rng.normal(0.0, 0.5, size=(d, da))
+    tr_a = (tr_f @ w_true + rng.normal(0.0, 0.2, size=(n_tr, da))).astype(np.float32)
+    id_a = (id_f @ w_true + rng.normal(0.0, 0.2, size=(100, da))).astype(np.float32)
+    ood_a = rng.normal(0.0, 5.0, size=(100, da)).astype(np.float32)
 
-    id_f = np.concatenate([cf[c] + rng.normal(0, 0.3, (25, df)) * np.r_[np.ones(20), np.full(df - 20, 0.05)] for c in range(k_cls)])
-    id_m = np.concatenate([cm[c] + rng.normal(0, 0.3, (25, dm)) for c in range(k_cls)])
-    id_a = np.concatenate([ca[c] + rng.normal(0, 0.4, (25, da)) for c in range(k_cls)])
-    id_y = np.repeat(np.arange(k_cls), 25)
+    mk = lambda x: {"emb_final": x, "emb_ctr": x, "hd_r1_std": x, "hd_a180_ch": x, "b5_r1": x[:, :32], "b5_r2_std": x[:, :32]}
+    cfg = OODConfig(pca_k=32, studt_pca_k=24)
+    det = V4MasterDetector(5, cfg).fit(mk(tr_f), tr_a, y)
+    si, so = det.score(mk(id_f), id_a), det.score(mk(ood_f), ood_a)
+    for k in V4_MASTER_SIGNALS:
+        assert float(np.median(so[k])) > float(np.median(si[k])), f"Sign failure on {k}"
 
-    ood_f = rng.normal(0, 0.5, (125, df))
-    ood_f[:, 20:32] += 4.0
-    ood_m = rng.normal(0, 0.6, (125, dm)) + 2.0
-    ood_a = rng.normal(0, 0.6, (125, da)) + 2.5
-    ood_y = rng.integers(0, k_cls, size=125)
-
-    det = CompactOODDetector(num_classes=k_cls, fit_gmm=True).fit(tr_f, tr_m, tr_y, tr_a)
-    id_s = det.score(id_f, id_m, id_a, id_y)
-    ood_s = det.score(ood_f, ood_m, ood_a, ood_y)
-    for k in ALL_COMPUTED_SIGNALS:
-        assert k in id_s and np.all(np.isfinite(id_s[k])) and np.all(np.isfinite(ood_s[k])), f"Bad {k}"
-        assert float(ood_s[k].mean()) > float(id_s[k].mean()), f"Sign violation in {k}: {ood_s[k].mean()} <= {id_s[k].mean()}"
-        cal = RankProbitCalibrator.fit(id_s[k])
-        assert float(cal.transform(ood_s[k]).mean()) > float(cal.transform(id_s[k]).mean())
+    dd = DualFrozenDriftDetector(5, cfg).fit(tr_f, tr_f, tr_f + rng.normal(0, 0.05, tr_f.shape), y)
+    sdi = dd.score(id_f, id_f, id_f + rng.normal(0, 0.05, id_f.shape))
+    sdo = dd.score(ood_f, ood_f, id_f)  # collapsed ft onto ID while base stays OOD!
+    assert float(np.median(sdo["rev_drift"])) > float(np.median(sdi["rev_drift"])), "Sign failure on rev_drift"

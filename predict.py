@@ -1,12 +1,4 @@
-"""Strictly per-sample inductive inference from weights/<run>/ + train_bank.safetensors -> CSV.
-
-Compliance invariants enforced at runtime:
-  1. Verifies total neural parameters across all non-bank *.safetensors <= 5,000,000.
-  2. Builds covariances, subspaces, k-NN banks, and Rank-Probit calibrators strictly from
-     exempt `weights/<run>/train_bank.safetensors`.
-  3. Zero test-batch or test-set statistics: shuffling or subsetting test.csv produces 100%
-     identical predictions and scores on every sample.
-"""
+"""Strictly Per-Sample Inductive Deterministic fp32 Inference for Phase 1 (4.056M) & Phase 2 (4.746M <= 5M)."""
 
 from __future__ import annotations
 
@@ -28,55 +20,182 @@ from config import (
     DEFAULT_WEIGHTS_DIR,
     KNOWN_CLASSES,
     MAX_INFERENCE_PARAMS,
-    RUN_PRESETS,
+    UNIT_MEAN,
+    UNIT_STD,
     UNKNOWN_LABEL,
-    get_preset,
 )
-from data import GalaxyDataset, get_d4_views, load_test_df, make_eval_transform, resolve_image_path, _decode_one
-from models import CompactGalaxyNet
-from ood_scoring import InferenceOODEngine
+from data import GalaxyDataset, decode_one, get_d4_views, load_test_df, make_eval_transform, resolve_image_path
+from models import Zoobot5FoldLoRANet, ZoobotMultiStageNet
+from ood_scoring import V4InferenceEngine
+
+_SPATIAL_KEYS: tuple[str, ...] = ("emb_final", "emb_ctr", "hd_r1_std", "hd_a180_ch", "b5_r1", "b5_r1_std", "b5_r2_std")
 
 
-def verify_and_load_models(run_name: str, weights_dir: Path, device: torch.device) -> tuple[dict[str, CompactGalaxyNet], int]:
-    """Load all inference neural checkpoints for `run_name` and strictly enforce <= 5,000,000 params."""
-    preset = get_preset(run_name)
+def verify_and_load_run(
+    run_name: str, weights_dir: Path, device: torch.device
+) -> tuple[ZoobotMultiStageNet | Zoobot5FoldLoRANet, V4InferenceEngine, int]:
+    """Audit ALL non-bank .safetensors in weights/<run>/ against <=5M cap, load model & OOD engine."""
     run_wdir = weights_dir / run_name
     if not run_wdir.is_dir():
         raise FileNotFoundError(f"Weights directory not found: {run_wdir}")
 
-    # Audit EVERY non-bank .safetensors file in weights/<run>/
     non_bank_files = sorted([p for p in run_wdir.glob("*.safetensors") if "bank" not in p.name.lower()])
-    total_disk_params = 0
+    if not non_bank_files:
+        raise FileNotFoundError(f"No model .safetensors found in {run_wdir}")
+
+    total_elements = 0
     for sf in non_bank_files:
-        sd_check = load_safetensors_torch(str(sf), device="cpu")
-        total_disk_params += sum(t.numel() for t in sd_check.values())
-    if total_disk_params > MAX_INFERENCE_PARAMS:
+        sd_chk = load_safetensors_torch(str(sf), device="cpu")
+        total_elements += sum(t.numel() for t in sd_chk.values())
+    if total_elements > MAX_INFERENCE_PARAMS:
         raise RuntimeError(
-            f"COMPLIANCE FAILURE: non-bank .safetensors in {run_wdir} total {total_disk_params:,} > {MAX_INFERENCE_PARAMS:,}"
+            f"COMPLIANCE FAILURE: non-bank .safetensors in {run_wdir} total {total_elements:,} > {MAX_INFERENCE_PARAMS:,}"
         )
 
-    models: dict[str, CompactGalaxyNet] = {}
-    for spec in preset.backbones:
-        sf_path = run_wdir / f"{spec.name}.safetensors"
-        if not sf_path.is_file():
-            raise FileNotFoundError(f"Missing model checkpoint: {sf_path}")
-        net = CompactGalaxyNet(
-            spec=spec,
-            num_classes=len(KNOWN_CLASSES),
-            head_type=preset.head_type,
-            sub_centers=preset.sub_centers,
-            cosine_scale=preset.cosine_scale,
-            pretrained=False,
-            with_aux_heads=False,
-        )
-        sd = load_safetensors_torch(str(sf_path), device="cpu")
-        net.load_inference_state_dict(sd)
-        net = net.to(device).eval()
-        if spec.channels_last:
-            net = net.to(memory_format=torch.channels_last)
-        models[spec.name] = net
+    engine = V4InferenceEngine(run_wdir / "train_bank.safetensors")
+    sf_path = run_wdir / engine.model_filename
+    if not sf_path.is_file():
+        raise FileNotFoundError(f"Missing model checkpoint {sf_path}")
 
-    return models, total_disk_params
+    sd = load_safetensors_torch(str(sf_path), device="cpu")
+    if engine.is_dual:
+        net: ZoobotMultiStageNet | Zoobot5FoldLoRANet = Zoobot5FoldLoRANet(
+            num_classes=len(KNOWN_CLASSES), num_folds=5, rank=4, alpha=8.0, pretrained=False
+        )
+    else:
+        net = ZoobotMultiStageNet(num_classes=len(KNOWN_CLASSES), pretrained=False)
+    net.load_inference_state_dict(sd)
+    return net.to(device).eval(), engine, total_elements
+
+
+def _enter_deterministic_fp32(device: torch.device) -> tuple[bool, bool, bool]:
+    prev = (
+        torch.backends.cuda.matmul.allow_tf32 if device.type == "cuda" else False,
+        torch.backends.cudnn.allow_tf32 if device.type == "cuda" else False,
+        torch.backends.cudnn.benchmark if device.type == "cuda" else False,
+    )
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+    return prev
+
+
+def _exit_deterministic_fp32(device: torch.device, prev: tuple[bool, bool, bool]) -> None:
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = prev[0]
+        torch.backends.cudnn.allow_tf32 = prev[1]
+        torch.backends.cudnn.benchmark = prev[2]
+        torch.backends.cudnn.deterministic = False
+
+
+@torch.inference_mode()
+def extract_multistage_d4_fp32(
+    model: ZoobotMultiStageNet, loader: DataLoader, device: torch.device, use_d4: bool = True
+) -> dict[str, np.ndarray]:
+    """Deterministic fp32 8xD4 multi-stage extraction for Phase 1 single Zoobot model."""
+    model.eval()
+    prev = _enter_deterministic_fp32(device)
+    acc: dict[str, list[np.ndarray]] = {k: [] for k in _SPATIAL_KEYS + ("logits",)}
+    ys: list[np.ndarray] = []
+    try:
+        for batch in loader:
+            imgs = batch[0].to(device, non_blocking=True)
+            if len(batch) == 3:
+                ys.append(batch[1].numpy())
+            views = get_d4_views(imgs) if use_d4 else [imgs]
+            inv_n = 1.0 / float(len(views))
+            sums: dict[str, torch.Tensor] | None = None
+            for v in views:
+                o = model.forward_multilayer(v)
+                if sums is None:
+                    sums = {k: val.float() for k, val in o.items()}
+                else:
+                    for k, val in o.items():
+                        sums[k] = sums[k] + val.float()
+            assert sums is not None
+            for k in acc:
+                acc[k].append((sums[k] * inv_n).cpu().numpy())
+    finally:
+        _exit_deterministic_fp32(device, prev)
+
+    out = {k: np.concatenate(v, 0).astype(np.float32) for k, v in acc.items()}
+    if ys:
+        out["labels"] = np.concatenate(ys, 0).astype(np.int64)
+    return out
+
+
+@torch.inference_mode()
+def extract_dual_5fold_d4_fp32(
+    model: Zoobot5FoldLoRANet,
+    loader: DataLoader,
+    device: torch.device,
+    folds_to_run: tuple[int, ...] = (0, 1, 2, 3, 4),
+    include_base: bool = True,
+    use_d4: bool = True,
+) -> dict[str, object]:
+    """Deterministic fp32 8xD4 dual-pass extraction sharing stem+blocks[0..3] across Pass 0 & folds (0.00e+00 exact!)."""
+    model.eval()
+    prev = _enter_deterministic_fp32(device)
+    base_acc: dict[str, list[np.ndarray]] = {"emb_final": [], "emb_ctr": []}
+    fold_acc: dict[int, dict[str, list[np.ndarray]]] = {
+        f: {k: [] for k in _SPATIAL_KEYS + ("logits",)} for f in folds_to_run
+    }
+    try:
+        for batch in loader:
+            imgs = batch[0].to(device, non_blocking=True)
+            views = get_d4_views(imgs) if use_d4 else [imgs]
+            inv_n = 1.0 / float(len(views))
+
+            b_sums: dict[str, torch.Tensor] | None = None
+            f_sums: dict[int, dict[str, torch.Tensor] | None] = {f: None for f in folds_to_run}
+
+            for v in views:
+                h3 = model.forward_shared_prefix(v)
+                if include_base:
+                    ob = model.forward_late_from_b3(h3, fold=None)
+                    if b_sums is None:
+                        b_sums = {"emb_final": ob["emb_final"].float(), "emb_ctr": ob["emb_ctr"].float()}
+                    else:
+                        b_sums["emb_final"] = b_sums["emb_final"] + ob["emb_final"].float()
+                        b_sums["emb_ctr"] = b_sums["emb_ctr"] + ob["emb_ctr"].float()
+                for f in folds_to_run:
+                    of = model.forward_late_from_b3(h3, fold=f)
+                    if f_sums[f] is None:
+                        f_sums[f] = {k: val.float() for k, val in of.items()}
+                    else:
+                        cur = f_sums[f]
+                        assert cur is not None
+                        for k, val in of.items():
+                            cur[k] = cur[k] + val.float()
+
+            if include_base:
+                assert b_sums is not None
+                base_acc["emb_final"].append((b_sums["emb_final"] * inv_n).cpu().numpy())
+                base_acc["emb_ctr"].append((b_sums["emb_ctr"] * inv_n).cpu().numpy())
+            for f in folds_to_run:
+                cur = f_sums[f]
+                assert cur is not None
+                for k in fold_acc[f]:
+                    fold_acc[f][k].append((cur[k] * inv_n).cpu().numpy())
+    finally:
+        _exit_deterministic_fp32(device, prev)
+
+    res: dict[str, object] = {}
+    if include_base:
+        res["base"] = {k: np.concatenate(v, 0).astype(np.float32) for k, v in base_acc.items()}
+    per_fold = {f: {k: np.concatenate(v, 0).astype(np.float32) for k, v in fold_acc[f].items()} for f in folds_to_run}
+    res["per_fold"] = per_fold
+    if len(folds_to_run) > 1:
+        res["mean_feats"] = {
+            k: np.mean([per_fold[f][k] for f in folds_to_run], axis=0).astype(np.float32)
+            for k in _SPATIAL_KEYS
+        }
+        res["fold_logits"] = [per_fold[f]["logits"] for f in folds_to_run]
+    return res
 
 
 @torch.inference_mode()
@@ -88,124 +207,80 @@ def predict_from_images(
     device: torch.device | None = None,
     batch_size: int = 64,
     num_workers: int = 4,
+    fusion_name: str | None = None,
     tau_override: float | None = None,
     astro_override: np.ndarray | None = None,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-    """Strictly per-sample inductive inference on an arbitrary array of RGB uint8 images."""
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, dict[str, object], dict[str, np.ndarray]]:
+    """Strictly per-sample inductive inference for Phase 1 OR Phase 2."""
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    preset = get_preset(run_name)
-    models, total_params = verify_and_load_models(run_name, weights_dir, device)
-    bank_path = weights_dir / run_name / "train_bank.safetensors"
-    engine = InferenceOODEngine(bank_path)
 
-    # Strictly per-image 40-D classical astrophysical features
+    model, engine, _ = verify_and_load_run(run_name, weights_dir, device)
     astro = astro_override if astro_override is not None else extract_astro_batch(images_rgb, num_threads=8)
-
-    # Strictly deterministic fp32 inference so predictions & scores are invariant to batch size/shuffling
-    if device.type == "cuda":
-        torch.set_float32_matmul_precision("highest")
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        torch.backends.cudnn.benchmark = False
-        torch.backends.cudnn.deterministic = True
     idx_all = np.arange(len(images_rgb), dtype=np.int64)
+    ev_tf = make_eval_transform(224, 3, UNIT_MEAN, UNIT_STD)
+    loader = DataLoader(GalaxyDataset(images_rgb, idx_all, ev_tf, ids=ids), batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=(device.type == "cuda"))
 
-    per_model_outputs: dict[str, dict[str, np.ndarray]] = {}
-    for spec in preset.backbones:
-        net = models[spec.name]
-        ev_tf = make_eval_transform(spec.img_size, spec.mean, spec.std, preset.use_asinh_6ch, preset.asinh_alpha)
-        ds = GalaxyDataset(images_rgb, idx_all, ev_tf, ids=ids)
-        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=(device.type == "cuda"))
-        efs, ems, lgs = [], [], []
-        for imgs, _ in loader:
-            imgs = imgs.to(device, non_blocking=True)
-            if spec.channels_last:
-                imgs = imgs.to(memory_format=torch.channels_last)
-            views = get_d4_views(imgs)
-            ef_s = em_s = lg_s = None
-            for v in views:
-                if spec.channels_last:
-                    v = v.contiguous(memory_format=torch.channels_last)
-                ef, em, lg = net.forward_multilayer(v)
-                ef_f, em_f, lg_f = ef.float(), em.float(), lg.float()
-                ef_s = ef_f if ef_s is None else (ef_s + ef_f)
-                em_s = em_f if em_s is None else (em_s + em_f)
-                lg_s = lg_f if lg_s is None else (lg_s + lg_f)
-            assert ef_s is not None and em_s is not None and lg_s is not None
-            efs.append((ef_s * 0.125).cpu().numpy())
-            ems.append((em_s * 0.125).cpu().numpy())
-            lgs.append((lg_s * 0.125).cpu().numpy())
-        per_model_outputs[spec.name] = {
-            "emb_final": np.concatenate(efs, 0).astype(np.float32),
-            "emb_mid": np.concatenate(ems, 0).astype(np.float32),
-            "logits": np.concatenate(lgs, 0).astype(np.float32),
-        }
+    fn = fusion_name if fusion_name is not None else engine.active_fusion
+    if engine.is_dual:
+        assert isinstance(model, Zoobot5FoldLoRANet)
+        ext = extract_dual_5fold_d4_fp32(model, loader, device, folds_to_run=(0, 1, 2, 3, 4), include_base=True, use_d4=True)
+        pred_cls, scores, _, blocks = engine.score_batch(
+            ext["mean_feats"], astro, base_feats=ext["base"], fold_logits=ext["fold_logits"], fusion_name=fn
+        )
+    else:
+        assert isinstance(model, ZoobotMultiStageNet)
+        ext_s = extract_multistage_d4_fp32(model, loader, device, use_d4=True)
+        ext = {"single": ext_s}
+        pred_cls, scores, _, blocks = engine.score_batch(ext_s, astro, fusion_name=fn)
 
-    pred_cls, fused_scores, is_unk = engine.score_batch(per_model_outputs, astro, tau_override=tau_override)
-    labels = [UNKNOWN_LABEL if bool(u) else KNOWN_CLASSES[int(c)] for c, u in zip(pred_cls, is_unk)]
-    df = pd.DataFrame({"id": ids.astype(str), "label": labels})
-    return df, fused_scores, pred_cls
+    tau = float(engine.taus.get(fn, engine.tau)) if tau_override is None else float(tau_override)
+    labels = [UNKNOWN_LABEL if float(s) > tau else KNOWN_CLASSES[int(c)] for c, s in zip(pred_cls, scores)]
+    sub = pd.DataFrame({"id": np.asarray(ids, dtype=str), "label": labels})
+    return sub, scores, pred_cls, ext, blocks
 
 
-def load_test_images_for_df(test_df: pd.DataFrame, test_dir: Path, cache_dir: Path | None = None) -> np.ndarray:
-    """Load RGB uint8 images matching the exact ID order in `test_df`."""
-    ids = np.asarray(test_df["id"].astype(str).tolist(), dtype=str)
+def load_test_images_for_df(test_df: pd.DataFrame, image_dir: Path, cache_dir: Path | None = None) -> np.ndarray:
     if cache_dir is not None:
-        npy_p = cache_dir / "_decoded_images" / "test_images.npy"
-        ids_p = cache_dir / "_decoded_images" / "test_ids.npy"
-        if npy_p.is_file() and ids_p.is_file():
-            c_ids = np.load(ids_p, allow_pickle=False)
-            c_imgs = np.load(npy_p, mmap_mode="r")
-            if len(c_ids) == len(ids) and np.array_equal(c_ids, ids):
-                return np.asarray(c_imgs)
-            # Support arbitrary shuffled or subsetted test_df cleanly via ID map!
-            pos = {str(k): i for i, k in enumerate(c_ids)}
-            if all(k in pos for k in ids):
-                return np.asarray(c_imgs[[pos[k] for k in ids]])
-
-    return np.stack([_decode_one(resolve_image_path(test_dir, k)) for k in ids], axis=0)
+        img_p = cache_dir / "_decoded_images" / "test_images.npy"
+        id_p = cache_dir / "_decoded_images" / "test_ids.npy"
+        if img_p.is_file() and id_p.is_file():
+            cached_ids = np.load(id_p, allow_pickle=False)
+            want_ids = np.asarray(test_df["id"].astype(str).tolist(), dtype=str)
+            if len(cached_ids) == len(want_ids) and np.array_equal(cached_ids, want_ids):
+                return np.load(img_p, mmap_mode="r")
+    ids = test_df["id"].astype(str).tolist()
+    out = np.empty((len(ids), 256, 256, 3), dtype=np.uint8)
+    for i, img_id in enumerate(ids):
+        out[i] = decode_one(resolve_image_path(image_dir, img_id))
+    return out
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Strictly per-sample inductive inference -> submission CSV.")
-    p.add_argument("--run", type=str, required=True, choices=list(RUN_PRESETS.keys()))
+    p = argparse.ArgumentParser(description="Strictly per-sample inductive deterministic fp32 predictor (<=5M).")
+    p.add_argument("--run", type=str, default="zoobot_5fold_lora")
+    p.add_argument("--fusion", type=str, default=None)
+    p.add_argument("--tau", type=float, default=None)
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    p.add_argument("--test-csv", type=Path, default=None)
     p.add_argument("--weights-dir", type=Path, default=DEFAULT_WEIGHTS_DIR)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
-    p.add_argument("--out", type=Path, default=None)
-    p.add_argument("--tau", type=float, default=None, help="Optional explicit threshold override.")
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--out", type=Path, default=DEFAULT_SUBMISSIONS_DIR / "submission.csv")
     return p.parse_args()
 
 
 def main() -> None:
-    t0 = time.perf_counter()
     args = parse_args()
-    test_df = pd.read_csv(args.test_csv) if args.test_csv is not None else load_test_df(args.data_dir)
-    ids = np.asarray(test_df["id"].astype(str).tolist(), dtype=str)
-    images = load_test_images_for_df(test_df, args.data_dir / "test", cache_dir=args.cache_dir)
-
-    df_out, fused, _ = predict_from_images(
-        run_name=args.run,
-        images_rgb=images,
-        ids=ids,
-        weights_dir=args.weights_dir,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        tau_override=args.tau,
+    t0 = time.perf_counter()
+    test_df = load_test_df(args.data_dir)
+    test_ids = np.asarray(test_df["id"].astype(str).tolist(), dtype=str)
+    test_images = load_test_images_for_df(test_df, args.data_dir / "test", cache_dir=args.cache_dir)
+    sub, _, _, _, _ = predict_from_images(
+        run_name=args.run, images_rgb=test_images, ids=test_ids,
+        weights_dir=args.weights_dir, fusion_name=args.fusion, tau_override=args.tau,
     )
-    out_path = args.out or (DEFAULT_SUBMISSIONS_DIR / f"{args.run}_submission.csv")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    df_out.to_csv(out_path, index=False)
-
-    print(f"\n[predict:{args.run}] Saved {out_path} (N={len(df_out)}) in {time.perf_counter()-t0:.1f}s")
-    vc = df_out["label"].value_counts()
-    for lbl in list(KNOWN_CLASSES) + [UNKNOWN_LABEL]:
-        cnt = int(vc.get(lbl, 0))
-        print(f"  {lbl:8s}: {cnt:4d} ({cnt / len(df_out) * 100:5.2f}%)")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    sub.to_csv(args.out, index=False)
+    print(f"[predict] Wrote {args.out} ({len(sub)} rows) in {time.perf_counter()-t0:.1f}s | counts={sub['label'].value_counts().to_dict()}")
 
 
 if __name__ == "__main__":
