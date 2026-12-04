@@ -1,0 +1,30 @@
+Repo ID: mwalmsley/zoobot-encoder-efficientnet_b0
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-efficientnet_b0
+Commit SHA: 48c010653c7670155ad8685d06d2dea0088a4a02
+Download Date: 2026-12-04
+Backbone Params: 4007548
+Total State Dict Elements (incl BN buffers): 4049613
+
+---
+Repo ID: timm/mobilenetv2_050.lamb_in1k
+URL: https://huggingface.co/timm/mobilenetv2_050.lamb_in1k
+Commit SHA: 8990230b131c231ad38b217b23cf9d2e7e70e8d0
+Download Date: 2026-12-04
+Backbone Params: 687680
+Total State Dict Elements (incl BN buffers): 706276
+
+---
+Repo ID: mwalmsley/zoobot-encoder-convnext_nano
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-convnext_nano
+Commit SHA: 494bae25811233bb6cec2389322b09866bfdbe08
+Download Date: 2026-12-04
+Backbone Params: 14952560
+Total State Dict Elements (incl BN buffers): 14952560
+
+---
+Repo ID: timm/convnextv2_femto.fcmae_ft_in1k
+URL: https://huggingface.co/timm/convnextv2_femto.fcmae_ft_in1k
+Commit SHA: 8cf231e1f85cfad1b89ecd93ce7d1e564e51a2a8
+Download Date: 2026-12-04
+Backbone Params: 4848240
+Total State Dict Elements (incl BN buffers): 4848240

@@ -4,5 +4,7 @@ cache/
 weights/
 outputs/
 submissions/
+base/*.safetensors
 __pycache__/
+
 
