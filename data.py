@@ -210,6 +210,7 @@ def make_train_transform(
     std: Sequence[float],
     asinh_alpha: float = 10.0,
     artifact_aug_p: float = 0.0,
+    center_crop: bool = False,
 ) -> Callable[[np.ndarray], torch.Tensor]:
     ops: list = [
         A.RandomRotate90(p=1.0),
@@ -225,7 +226,10 @@ def make_train_transform(
         ),
     ]
     if img_size != 256:
-        ops.append(A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_CUBIC))
+        if center_crop:
+            ops.append(A.CenterCrop(height=img_size, width=img_size))
+        else:
+            ops.append(A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_CUBIC))
     return GalaxyImageTransform(
         spatial=A.Compose(ops),
         in_chans=in_chans,
@@ -236,76 +240,20 @@ def make_train_transform(
     )
 
 
-class DualNormGalaxyDataset(Dataset):
-    """Applies ONE shared photometric-safe spatial aug per image, then returns (x_teacher, x_student, label)."""
-
-    def __init__(
-        self,
-        images: np.ndarray,
-        indices: np.ndarray,
-        labels: np.ndarray,
-        img_size: int,
-        teacher_mean: Sequence[float],
-        teacher_std: Sequence[float],
-        student_mean: Sequence[float],
-        student_std: Sequence[float],
-        train: bool = True,
-    ) -> None:
-        self.images = images
-        self.indices = np.asarray(indices, dtype=np.int64)
-        self.labels = np.asarray(labels, dtype=np.int64)
-        ops: list = []
-        if train:
-            ops.extend([
-                A.RandomRotate90(p=1.0),
-                A.HorizontalFlip(p=0.5),
-                A.VerticalFlip(p=0.5),
-                A.Affine(
-                    scale=(0.95, 1.05),
-                    translate_percent={"x": (-0.04, 0.04), "y": (-0.04, 0.04)},
-                    rotate=(-180.0, 180.0),
-                    interpolation=cv2.INTER_CUBIC,
-                    border_mode=cv2.BORDER_REFLECT_101,
-                    p=0.85,
-                ),
-            ])
-        if img_size != 256:
-            ops.append(A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_CUBIC))
-        self.spatial = A.Compose(ops) if ops else None
-        self.t_mean = np.asarray(teacher_mean, dtype=np.float32).reshape(1, 1, 3)
-        self.t_std = np.asarray(teacher_std, dtype=np.float32).reshape(1, 1, 3)
-        self.s_mean = np.asarray(student_mean, dtype=np.float32).reshape(1, 1, 3)
-        self.s_std = np.asarray(student_std, dtype=np.float32).reshape(1, 1, 3)
-        self.same_norm = bool(np.allclose(self.t_mean, self.s_mean) and np.allclose(self.t_std, self.s_std))
-
-    def __len__(self) -> int:
-        return len(self.indices)
-
-    def __getitem__(self, i: int):
-        img = np.array(self.images[self.indices[i]], copy=True)
-        if self.spatial is not None:
-            img = self.spatial(image=img)["image"]
-        f01 = img.astype(np.float32) * (1.0 / 255.0)
-        xt = (f01 - self.t_mean) / self.t_std
-        t_tensor = torch.from_numpy(np.ascontiguousarray(xt.transpose(2, 0, 1))).float()
-        if self.same_norm:
-            s_tensor = t_tensor
-        else:
-            xs = (f01 - self.s_mean) / self.s_std
-            s_tensor = torch.from_numpy(np.ascontiguousarray(xs.transpose(2, 0, 1))).float()
-        return t_tensor, s_tensor, int(self.labels[i])
-
-
 def make_eval_transform(
     img_size: int,
     in_chans: int,
     mean: Sequence[float],
     std: Sequence[float],
     asinh_alpha: float = 10.0,
+    center_crop: bool = False,
 ) -> Callable[[np.ndarray], torch.Tensor]:
     ops: list = []
     if img_size != 256:
-        ops.append(A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_CUBIC))
+        if center_crop:
+            ops.append(A.CenterCrop(height=img_size, width=img_size))
+        else:
+            ops.append(A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_CUBIC))
     return GalaxyImageTransform(
         spatial=A.Compose(ops) if ops else None,
         in_chans=in_chans,

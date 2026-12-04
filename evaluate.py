@@ -1,4 +1,4 @@
-"""v2_norm5 Evaluation: <=5M compliance audit, per-signal breakdown, confusion matrix, q sweep CSVs, and invariance audit."""
+"""Plan B Diagnostic Evaluator: 4 fusions, q90..q98 sweep (pi=0.28/0.30/0.302), per-class FPR, deciles, invariance audit."""
 
 from __future__ import annotations
 
@@ -25,19 +25,18 @@ from config import (
 )
 from data import load_test_df
 from ood_scoring import (
-    ASTRO_SIGNALS,
+    BASE_SIGNALS,
+    FUSION_NAMES,
     NORM5_SIGNALS,
-    RankProbitCalibrator,
-    cross_model_jsd,
     estimate_implied_u_k_from_tail,
     smoothed_val_quantile,
-    softmax_np,
 )
 from predict import load_test_images_for_df, predict_from_images, verify_and_load_run
 
 
 def run_invariance_test(
     run_name: str,
+    fusion_name: str,
     full_df: pd.DataFrame,
     full_scores: np.ndarray,
     test_images: np.ndarray,
@@ -45,20 +44,19 @@ def run_invariance_test(
     weights_dir: Path,
     sample_n: int = 256,
 ) -> None:
-    """Verify 100% identical predictions and <1e-4 median score diff on shuffled test AND 50% subset."""
     rng = np.random.default_rng(123)
     n = min(sample_n, len(test_ids))
     sub_idx = np.sort(rng.choice(len(test_ids), size=n, replace=False))
     shuf_idx = rng.permutation(sub_idx)
     half_idx = shuf_idx[: n // 2]
 
-    df_shuf, sc_shuf, _, _ = predict_from_images(
+    df_shuf, sc_shuf, _, _, _ = predict_from_images(
         run_name=run_name, images_rgb=test_images[shuf_idx], ids=test_ids[shuf_idx],
-        weights_dir=weights_dir, batch_size=32, num_workers=2,
+        weights_dir=weights_dir, batch_size=32, num_workers=2, fusion_name=fusion_name,
     )
-    df_half, sc_half, _, _ = predict_from_images(
+    df_half, sc_half, _, _, _ = predict_from_images(
         run_name=run_name, images_rgb=test_images[half_idx], ids=test_ids[half_idx],
-        weights_dir=weights_dir, batch_size=16, num_workers=2,
+        weights_dir=weights_dir, batch_size=16, num_workers=2, fusion_name=fusion_name,
     )
 
     ref_lbl = dict(zip(full_df["id"].astype(str), full_df["label"].astype(str)))
@@ -69,7 +67,7 @@ def run_invariance_test(
     half_match = all(ref_lbl[i] == l for i, l in zip(df_half["id"], df_half["label"]))
     half_diffs = np.array([abs(ref_sc[i] - float(s)) for i, s in zip(df_half["id"], sc_half)], dtype=np.float64)
 
-    print("\n=== Strictly Per-Sample Inductive Invariance Audit ===")
+    print(f"\n=== Strictly Per-Sample Inductive Invariance Audit ({run_name} / {fusion_name}) ===")
     print(f"  Shuffled test (N={len(shuf_idx):4d}) | 100% label match={shuf_match} | med |diff|={np.median(shuf_diffs):.2e} | max |diff|={shuf_diffs.max():.2e}")
     print(f"  50% subset   (N={len(half_idx):4d}) | 100% label match={half_match} | med |diff|={np.median(half_diffs):.2e} | max |diff|={half_diffs.max():.2e}")
     assert shuf_match and half_match, "INDUCTIVE INVARIANCE FAILURE!"
@@ -78,16 +76,16 @@ def run_invariance_test(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Evaluate v2_norm5 run (solo or hybrid) + invariance audit + q sweep CSVs.")
-    p.add_argument("--run", type=str, required=True, help="Run dir under weights/ (zoobot_v2_solo or zoobot_v2_hybrid).")
+    p = argparse.ArgumentParser(description="Plan B diagnostic evaluation + invariance audit + CSV export.")
+    p.add_argument("--run", type=str, required=True)
+    p.add_argument("--fusion", type=str, default=None, choices=list(FUSION_NAMES), help="Fusion for detailed sweep/export/invariance.")
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     p.add_argument("--weights-dir", type=Path, default=DEFAULT_WEIGHTS_DIR)
     p.add_argument("--outputs-dir", type=Path, default=DEFAULT_OUTPUTS_DIR)
     p.add_argument("--submissions-dir", type=Path, default=DEFAULT_SUBMISSIONS_DIR)
-    p.add_argument("--export-csvs", action="store_true", help="Write submissions/<run>_q{90,92,94,95}.csv.")
+    p.add_argument("--export-csvs", action="store_true", help="Write submissions/<run>_q{92,94,95,96,97}.csv.")
     p.add_argument("--skip-invariance", action="store_true")
-    p.add_argument("--teacher-diag", action="store_true", help="Diagnostic ceiling evaluation of training-only teacher in outputs/teacher/ (NEVER exports CSVs).")
     return p.parse_args()
 
 
@@ -98,189 +96,154 @@ def main() -> None:
     print(f"==================== EVALUATE: {run_name} ====================")
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _, engine, total_elements = verify_and_load_run(run_name, args.weights_dir, dev)
+    active_fusion = args.fusion if args.fusion is not None else engine.default_fusion
+    print(f"\n=== Compliance Parameter Cap Audit ===")
+    print(f"  Model file: {engine.model_filename} | map_5={engine.map_5.tolist()} | use_head_5={engine.use_head_5} | T_10={engine.T_10:.3f} T_5={engine.T_5:.3f}")
+    print(f"  Total non-bank .safetensors elements: {total_elements:,} / {MAX_INFERENCE_PARAMS:,} (headroom={MAX_INFERENCE_PARAMS - total_elements:,}) -> PASS")
+
     test_df = load_test_df(args.data_dir)
     test_ids = np.asarray(test_df["id"].astype(str).tolist(), dtype=str)
     test_images = load_test_images_for_df(test_df, args.data_dir / "test", cache_dir=args.cache_dir)
 
     te_astro_p = args.cache_dir / "_decoded_images" / "test_astro_40d.npy"
-    if te_astro_p.is_file():
-        test_astro = np.load(te_astro_p)
-    else:
-        test_astro = extract_astro_batch(test_images, num_threads=8)
-        np.save(te_astro_p, test_astro)
+    test_astro = np.load(te_astro_p) if te_astro_p.is_file() else extract_astro_batch(test_images, num_threads=8)
 
-    if args.teacher_diag:
-        assert not args.export_csvs, "Teacher (>5M) is diagnostic-only and MUST NEVER export submission CSVs!"
-        from safetensors.torch import load_file as load_safetensors_torch
-        from torch.utils.data import DataLoader
-        from data import GalaxyDataset, make_eval_transform
-        from models import build_model
-        from ood_scoring import InferenceOODEngine
-        from predict import extract_d4_fp32
+    sub_df, test_scores, test_preds, te_ext, te_fusions = predict_from_images(
+        run_name=run_name, images_rgb=test_images, ids=test_ids,
+        weights_dir=args.weights_dir, device=dev, fusion_name=active_fusion, astro_override=test_astro,
+    )
 
-        t_dir = args.outputs_dir / "teacher"
-        engine = InferenceOODEngine(t_dir / "teacher_bank.safetensors")
-        mk0 = engine.model_keys[0]
-        mm = engine.model_meta[mk0]
-        sf_path = t_dir / mm["filename"]
-        sd = load_safetensors_torch(str(sf_path), device="cpu")
-        total_elements = sum(t.numel() for t in sd.values())
-        print(f"\n=== Teacher Diagnostic Ceiling Audit (NOT for submission) ===")
-        print(f"  Teacher: {mk0} ({sf_path}) | elements: {total_elements:,} (>5M, training-only)")
-        net = build_model(mk0, num_classes=len(KNOWN_CLASSES), pretrained=False)
-        net.load_inference_state_dict(sd)
-        net = net.to(dev).eval()
-        ev_tf = make_eval_transform(mm["img_size"], mm["in_chans"], mm["mean"], mm["std"], mm["asinh_alpha"])
-        ds = GalaxyDataset(test_images, np.arange(len(test_images), dtype=np.int64), ev_tf, ids=test_ids)
-        loader = DataLoader(ds, batch_size=64, shuffle=False, num_workers=4, pin_memory=(dev.type == "cuda"))
-        te_feats_by_m = {mk0: extract_d4_fp32(net, loader, dev, use_d4=True)}
-        test_preds, test_scores, _ = engine.score_batch(te_feats_by_m, test_astro)
-        sub_df = None
-        cache_p = t_dir / "analysis_cache_fp32.npz"
-        summary_dir = t_dir
-    else:
-        _, engine, total_elements = verify_and_load_run(run_name, args.weights_dir, dev)
-        print(f"\n=== Compliance Parameter Cap Audit ===")
-        print(f"  Models loaded: {engine.model_keys} ({engine.model_filenames})")
-        print(f"  Total non-bank .safetensors elements: {total_elements:,} / {MAX_INFERENCE_PARAMS:,} (headroom={MAX_INFERENCE_PARAMS - total_elements:,}) -> PASS")
-
-        sub_df, test_scores, test_preds, te_feats_by_m = predict_from_images(
-            run_name=run_name, images_rgb=test_images, ids=test_ids,
-            weights_dir=args.weights_dir, device=dev, astro_override=test_astro,
-        )
-
-        sample_p = args.data_dir / "sample_submission.csv"
-        if sample_p.is_file():
-            s_df = pd.read_csv(sample_p)
-            assert list(sub_df.columns) == list(s_df.columns)
-            assert len(sub_df) == len(s_df) and np.array_equal(sub_df["id"].to_numpy(), s_df["id"].astype(str).to_numpy())
-        cache_p = args.outputs_dir / run_name / "analysis_cache_fp32.npz"
-        summary_dir = args.outputs_dir / run_name
+    sample_p = args.data_dir / "sample_submission.csv"
+    if sample_p.is_file():
+        s_df = pd.read_csv(sample_p)
+        assert list(sub_df.columns) == list(s_df.columns)
+        assert len(sub_df) == len(s_df) and np.array_equal(sub_df["id"].to_numpy(), s_df["id"].astype(str).to_numpy())
 
     # Load saved holdout val features and persist test features into analysis_cache_fp32.npz
+    cache_p = args.outputs_dir / run_name / "analysis_cache_fp32.npz"
     with np.load(cache_p) as d:
         cdata = {k: d[k] for k in d.files}
-
-    if len(engine.model_keys) == 1:
-        mk0 = engine.model_keys[0]
-        va_by_m = {mk0: {"emb_final": cdata["va_f"], "emb_ctr": cdata["va_c"], "logits": cdata["va_lg"]}}
-        cdata["te_f"] = te_feats_by_m[mk0]["emb_final"]
-        cdata["te_c"] = te_feats_by_m[mk0]["emb_ctr"]
-        cdata["te_lg"] = te_feats_by_m[mk0]["logits"]
-        cdata["te_a"] = test_astro
-    else:
-        va_by_m = {
-            "zoobot": {"emb_final": cdata["z_va_f"], "emb_ctr": cdata["z_va_c"], "logits": cdata["z_va_lg"]},
-            "micro_6ch": {"emb_final": cdata["m_va_f"], "emb_ctr": cdata["m_va_c"], "logits": cdata["m_va_lg"]},
-        }
-        cdata["z_te_f"] = te_feats_by_m["zoobot"]["emb_final"]
-        cdata["z_te_c"] = te_feats_by_m["zoobot"]["emb_ctr"]
-        cdata["z_te_lg"] = te_feats_by_m["zoobot"]["logits"]
-        cdata["m_te_f"] = te_feats_by_m["micro_6ch"]["emb_final"]
-        cdata["m_te_c"] = te_feats_by_m["micro_6ch"]["emb_ctr"]
-        cdata["m_te_lg"] = te_feats_by_m["micro_6ch"]["logits"]
-        cdata["te_a"] = test_astro
+    cdata["te_f"] = te_ext["emb_final"]
+    cdata["te_c"] = te_ext["emb_ctr"]
+    cdata["te_l10"] = te_ext["logits_10"]
+    cdata["te_l5"] = te_ext["logits_5"]
+    cdata["te_a"] = test_astro
     np.savez(cache_p, **cdata)
 
+    va_ext = {"emb_final": cdata["va_f"], "emb_ctr": cdata["va_c"], "logits_10": cdata["va_l10"], "logits_5": cdata["va_l5"]}
     va_y, va_a = cdata["va_y"], cdata["va_a"]
-    va_preds, val_scores, _ = engine.score_batch(va_by_m, va_a)
+    va_preds, _, va_cal, va_fusions = engine.score_batch(va_ext, va_a, fusion_name=active_fusion)
+    _, _, te_cal, _ = engine.score_batch(te_ext, test_astro, fusion_name=active_fusion)
+
     va_acc = float(np.mean(va_preds == va_y))
     va_f1 = float(f1_score(va_y, va_preds, average="macro", zero_division=0))
+    acc_map5 = float(np.mean(va_ext["logits_10"][:, engine.map_5].argmax(-1) == va_y))
+    acc_head5 = float(np.mean(va_ext["logits_5"].argmax(-1) == va_y))
 
     print(f"\n=== Holdout Closed-Set Val Accuracy & Confusion Matrix (N_val={len(va_y)}) ===")
-    for mk in engine.model_keys:
-        p_m = softmax_np(va_by_m[mk]["logits"], engine.model_meta[mk]["temperature"]).argmax(-1)
-        print(f"  {mk:12s} | T={engine.model_meta[mk]['temperature']:.3f} | val_acc={np.mean(p_m == va_y):.4f} | val_f1={f1_score(va_y, p_m, average='macro'):.4f}")
-    print(f"  >>> ENSEMBLE/FINAL | val_acc={va_acc:.4f} | val_f1={va_f1:.4f}")
-
+    print(f"  val_acc(map5)={acc_map5:.4f} | val_acc(head5)={acc_head5:.4f} | ACTIVE -> val_acc={va_acc:.4f} val_f1={va_f1:.4f}")
     cm = confusion_matrix(va_y, va_preds, labels=list(range(len(KNOWN_CLASSES))))
-    print("\n  Holdout Val Confusion Matrix (rows=true, cols=pred):")
     print("            " + " ".join(f"{c:>7s}" for c in KNOWN_CLASSES))
     for i, c in enumerate(KNOWN_CLASSES):
         print(f"    {c:8s}" + " ".join(f"{cm[i, j]:7d}" for j in range(len(KNOWN_CLASSES))))
 
-    # Per-signal breakdown
-    print(f"\n=== Per-Signal & Fused Tail Separation ({run_name}) ===")
-    print(f"  {'Signal / Block':26s} | {'pi@50':>6s} | {'pi@90':>6s} | {'pi@92':>6s} | {'pi@94':>6s} | {'pi@95':>6s} | {'UK90(p30)':>9s} | {'UK92(p30)':>9s} | {'UK94(p30)':>9s}")
-    print("  " + "-" * 102)
+    # Per-signal & all 4 fusions summary table
+    print(f"\n=== Per-Signal & 4-Fusion Tail Separation ({run_name}) ===")
+    print(f"  {'Signal / Fusion':18s} | {'pi@50':>6s} | {'pi@90':>6s} | {'pi@94':>6s} | {'pi@95':>6s} | {'pi@96':>6s} | {'pi@97':>6s} | {'UK94(302)':>9s} | {'UK95(302)':>9s} | {'UK96(302)':>9s} | {'UK97(302)':>9s}")
+    print("  " + "-" * 116)
 
     def _row(label: str, v_arr: np.ndarray, t_arr: np.ndarray) -> dict[str, float]:
-        pis = {q: (float(np.mean(t_arr > smoothed_val_quantile(v_arr, q))) - (1 - q)) / q * 100 for q in (0.50, 0.90, 0.92, 0.94, 0.95)}
-        u90 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.90, 0.30, va_acc)["score"]
-        u92 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.92, 0.30, va_acc)["score"]
-        u94 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.94, 0.30, va_acc)["score"]
+        pis = {q: (float(np.mean(t_arr > smoothed_val_quantile(v_arr, q))) - (1 - q)) / q * 100 for q in (0.50, 0.90, 0.94, 0.95, 0.96, 0.97)}
+        u94 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.94, 0.302, va_acc)["score"]
+        u95 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.95, 0.302, va_acc)["score"]
+        u96 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.96, 0.302, va_acc)["score"]
+        u97 = estimate_implied_u_k_from_tail(v_arr, t_arr, 0.97, 0.302, va_acc)["score"]
         print(
-            f"  {label:26s} | {pis[0.50]:5.1f}% | {pis[0.90]:5.1f}% | {pis[0.92]:5.1f}% | {pis[0.94]:5.1f}% | {pis[0.95]:5.1f}% | "
-            f"{u90:9.4f} | {u92:9.4f} | {u94:9.4f}"
+            f"  {label:18s} | {pis[0.50]:5.1f}% | {pis[0.90]:5.1f}% | {pis[0.94]:5.1f}% | {pis[0.95]:5.1f}% | {pis[0.96]:5.1f}% | {pis[0.97]:5.1f}% | "
+            f"{u94:9.4f} | {u95:9.4f} | {u96:9.4f} | {u97:9.4f}"
         )
         return pis
 
-    for mk in engine.model_keys:
-        v_raw = engine.detectors[mk].score(va_by_m[mk]["emb_final"], va_by_m[mk]["emb_ctr"])
-        t_raw = engine.detectors[mk].score(te_feats_by_m[mk]["emb_final"], te_feats_by_m[mk]["emb_ctr"])
-        vp_list, tp_list = [], []
-        for s in NORM5_SIGNALS:
-            cal = engine.calibrators[f"{mk}:{s}"]
-            vz, tz = cal.transform(v_raw[s]), cal.transform(t_raw[s])
-            vp_list.append(vz)
-            tp_list.append(tz)
-            _row(f"{mk}:{s}", vz, tz)
-        _row(f"{mk}:B_norm5", np.mean(vp_list, 0), np.mean(tp_list, 0))
+    for s in BASE_SIGNALS + NORM5_SIGNALS:
+        _row(s, va_cal[s], te_cal[s])
+    _row("B_norm5", va_fusions["B_norm5"], te_fusions["B_norm5"])
+    _row("B_astro", va_fusions["B_astro"], te_fusions["B_astro"])
+    print("  " + "-" * 116)
+    fusion_summary = {}
+    for fn in FUSION_NAMES:
+        pis = _row(fn, va_fusions[fn], te_fusions[fn])
+        q_dict = {}
+        for q in ood_cfg.q_sweep:
+            thr = smoothed_val_quantile(va_fusions[fn], q)
+            is_u = te_fusions[fn] > thr
+            e28 = estimate_implied_u_k_from_tail(va_fusions[fn], te_fusions[fn], q, 0.28, va_acc)["score"]
+            e30 = estimate_implied_u_k_from_tail(va_fusions[fn], te_fusions[fn], q, 0.30, va_acc)["score"]
+            e302 = estimate_implied_u_k_from_tail(va_fusions[fn], te_fusions[fn], q, 0.302, va_acc)["score"]
+            q_dict[f"q{int(round(q*100))}"] = {"tau": thr, "unk": float(is_u.mean() * 100), "p28": e28, "p30": e30, "p302": e302}
+        fusion_summary[fn] = {"pis": {str(k): v for k, v in pis.items()}, "q": q_dict}
 
-    va_a_raw = engine.astro_det.score(va_a, va_preds)
-    te_a_raw = engine.astro_det.score(test_astro, test_preds)
-    v_astro = np.mean([engine.calibrators[s].transform(va_a_raw[s]) for s in ASTRO_SIGNALS], axis=0)
-    t_astro = np.mean([engine.calibrators[s].transform(te_a_raw[s]) for s in ASTRO_SIGNALS], axis=0)
-    _row("B_astro", v_astro, t_astro)
-
-    if len(engine.model_keys) >= 2 and "ens_jsd_cal" in engine.calibrators:
-        vp_unw = [softmax_np(va_by_m[mk]["logits"], engine.model_meta[mk]["temperature"]) for mk in engine.model_keys]
-        tp_unw = [softmax_np(te_feats_by_m[mk]["logits"], engine.model_meta[mk]["temperature"]) for mk in engine.model_keys]
-        _row("ens_jsd_cal", engine.calibrators["ens_jsd_cal"].transform(cross_model_jsd(vp_unw)), engine.calibrators["ens_jsd_cal"].transform(cross_model_jsd(tp_unw)))
-
-    print("  " + "-" * 102)
-    fused_pis = _row(f"FUSED [{run_name}]", val_scores, test_scores)
-
-    print(f"\n=== Smoothed-Quantile Sweep & Class Balance ({run_name}) ===")
-    q_summary = {}
+    # Detailed sweep + per-class balance + per-class holdout val FPR + decile ratios for active_fusion
+    v_act, t_act = va_fusions[active_fusion], te_fusions[active_fusion]
+    print(f"\n=== Detailed Sweep: {run_name} [{active_fusion}] ===")
     for q in ood_cfg.q_sweep:
-        thr = smoothed_val_quantile(val_scores, q)
-        is_u = test_scores > thr
-        e28 = estimate_implied_u_k_from_tail(val_scores, test_scores, q, 0.28, va_acc, use_smoothed_tau=True)
-        e30 = estimate_implied_u_k_from_tail(val_scores, test_scores, q, 0.30, va_acc, use_smoothed_tau=True)
+        thr = smoothed_val_quantile(v_act, q)
+        is_u = t_act > thr
+        e28 = estimate_implied_u_k_from_tail(v_act, t_act, q, 0.28, va_acc)["score"]
+        e30 = estimate_implied_u_k_from_tail(v_act, t_act, q, 0.30, va_acc)["score"]
+        e302 = estimate_implied_u_k_from_tail(v_act, t_act, q, 0.302, va_acc)["score"]
         lbls = [UNKNOWN_LABEL if bool(u) else KNOWN_CLASSES[int(c)] for c, u in zip(test_preds, is_u)]
         vc = pd.Series(lbls).value_counts()
         bal = {c: int(vc.get(c, 0)) for c in list(KNOWN_CLASSES) + [UNKNOWN_LABEL]}
         bal_s = " ".join(f"{c}:{bal[c]:3d}" for c in KNOWN_CLASSES)
+        fpr_s = ""
+        if q in (0.94, 0.95, 0.96, 0.97):
+            vfprs = [float(np.mean(v_act[va_y == ci] > thr)) * 100.0 for ci in range(len(KNOWN_CLASSES))]
+            fpr_s = " | val_FPR%(" + "/".join(f"{x:.1f}" for x in vfprs) + ")"
         print(
             f"  q={q:.2f} (tau={thr:+.4f}, unk={is_u.mean()*100:5.2f}% [{bal['unknown']:4d}]) | "
-            f"UK(p28/p30)={e28['score']:.4f}/{e30['score']:.4f} | {bal_s}"
+            f"UK(28/30/302)={e28:.4f}/{e30:.4f}/{e302:.4f} | {bal_s}{fpr_s}"
         )
-        q_summary[f"q{int(round(q*100))}"] = {"tau": thr, "unk": float(is_u.mean()*100), "p28": e28["score"], "p30": e30["score"], "bal": bal}
-        if args.export_csvs:
+        if args.export_csvs and q in ood_cfg.export_qs:
             args.submissions_dir.mkdir(parents=True, exist_ok=True)
-            out_p = args.submissions_dir / f"{run_name}_q{int(round(q*100)):02d}.csv"
+            out_p = args.submissions_dir / f"{run_name}_{active_fusion}_q{int(round(q*100)):02d}.csv"
             pd.DataFrame({"id": test_ids, "label": lbls}).to_csv(out_p, index=False)
 
-    summary_p = summary_dir / "eval_summary.json"
+    # Test/Val Decile Ratio Table (0-10% through 90-100%)
+    edges = np.quantile(v_act, np.linspace(0.0, 1.0, 11))
+    edges[0], edges[-1] = -np.inf, np.inf
+    v_hist, _ = np.histogram(v_act, bins=edges)
+    t_hist, _ = np.histogram(t_act, bins=edges)
+    v_pct = v_hist / len(v_act)
+    t_pct = t_hist / len(t_act)
+    print(f"\n=== Test / Val Decile Ratio Table ({run_name} [{active_fusion}]) ===")
+    deciles = []
+    for i in range(10):
+        ratio = float(t_pct[i] / max(v_pct[i], 1e-9))
+        print(f"  Decile {i*10:2d}-{(i+1)*10:3d}% | val={v_pct[i]*100:5.2f}% | test={t_pct[i]*100:5.2f}% | test/val={ratio:5.2f}x")
+        deciles.append({"decile": f"{i*10}-{(i+1)*10}%", "val_pct": float(v_pct[i]*100), "test_pct": float(t_pct[i]*100), "ratio": ratio})
+
+    summary_p = args.outputs_dir / run_name / "eval_summary.json"
     summary_p.write_text(
         json.dumps(
             {
                 "run_name": run_name,
+                "active_fusion": active_fusion,
                 "total_elements": total_elements,
+                "map_5": engine.map_5.tolist(),
+                "use_head_5": engine.use_head_5,
                 "val_acc": va_acc,
                 "val_f1": va_f1,
-                "pis": {str(k): v for k, v in fused_pis.items()},
-                "q": q_summary,
+                "fusions": fusion_summary,
+                "deciles": deciles,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
 
-    if (not args.skip_invariance) and (not args.teacher_diag):
-        assert sub_df is not None
-        run_invariance_test(run_name, sub_df, test_scores, test_images, test_ids, args.weights_dir)
+    if not args.skip_invariance:
+        run_invariance_test(run_name, active_fusion, sub_df, test_scores, test_images, test_ids, args.weights_dir)
 
 
 if __name__ == "__main__":
