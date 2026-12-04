@@ -8,3 +8,4 @@ base/*.safetensors
 __pycache__/
 
 
+base/teachers/*.safetensors
