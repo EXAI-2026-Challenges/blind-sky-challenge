@@ -1,2 +1,5 @@
 .venv/
 data/
+cache/
+submissions/
+__pycache__/
