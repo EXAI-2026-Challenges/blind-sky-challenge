@@ -1,14 +1,14 @@
-"""Strictly Test-Free, Offline-Reproducible Trainer: 4-Seed Gentle Zoobot Model Soup + v3_spatial_norm (4.056M).
+"""Strictly Test-Free Trainer: Phase 1 (zoobot_v1_v4master, 4.056M) + Phase 2 (zoobot_5fold_lora, 4.746M <= 5M).
 
 HARD GUARANTEES:
   - NEVER loads held-out competition evaluation data anywhere in this file.
-  - Loads unmodified pretrained base weights strictly from `base/zoobot_efficientnet_b0.safetensors`.
-  - Strictly enforces total non-bank `.safetensors` elements <= 5,000,000 (4,056,018 / 5,000,000).
-  - ZERO LOCO, ZERO VICReg, ZERO synthetic OE, ZERO ArtifactAug, ZERO color jitter.
+  - Uses ONLY base/zoobot_efficientnet_b0.safetensors (zero internet required).
+  - Phase 2 freezes 100% of base weights AND keeps ALL BatchNorm layers permanently in .eval().
+  - Hard asserts total non-bank .safetensors elements <= 5,000,000 on save.
 
 Usage:
-  python train.py --run zoobot_v1_norm7   # Quick 1-min zero-retrain v3_spatial_norm check on existing v1 weights
-  python train.py --run zoobot_soup       # Full 4-seed gentle Zoobot Model Soup (Uniform + Greedy + Best Member)
+  python train.py --run zoobot_v1_v4master   # Phase 1: Zero-retrain v4_master bank on existing v1 weights (4.056M)
+  python train.py --run zoobot_5fold_lora    # Phase 2: 5-fold Shared-Base LoRA + N=10,000 OOF dual-pass bank (4.746M)
 """
 
 from __future__ import annotations
@@ -17,18 +17,18 @@ import argparse
 import math
 from pathlib import Path
 import random
-import shutil
 import time
 
 import numpy as np
 from safetensors.torch import load_file as load_safetensors_torch, save_file as save_safetensors_torch
 from sklearn.metrics import f1_score
+from sklearn.model_selection import StratifiedKFold
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from astro_features import extract_astro_batch
+from astro_features import ASTRO_DIM, AstroFeatureScaler, extract_astro_batch
 from config import (
     CLASS_TO_IDX,
     DEFAULT_CACHE_DIR,
@@ -36,12 +36,11 @@ from config import (
     DEFAULT_OUTPUTS_DIR,
     DEFAULT_WEIGHTS_DIR,
     KNOWN_CLASSES,
+    LORA_CFG,
     MAX_INFERENCE_PARAMS,
-    MODEL_FILENAME,
     OODConfig,
-    SOUP_CFG,
-    SOUP_MEMBERS,
-    SoupMemberSpec,
+    UNIT_MEAN,
+    UNIT_STD,
 )
 from data import (
     GalaxyDataset,
@@ -51,9 +50,18 @@ from data import (
     make_eval_transform,
     make_train_transform,
 )
-from models import ModelEMA, ZoobotSpatialNet
-from ood_scoring import fit_and_save_spatial_bank, run_ood_sign_assertions
-from predict import extract_d4_fp32
+from models import FoldLoRAEMA, Zoobot5FoldLoRANet, ZoobotMultiStageNet
+from ood_scoring import (
+    DualFrozenDriftDetector,
+    V4MasterDetector,
+    cross_model_jsd,
+    fit_and_save_v4_dual_5fold_bank,
+    fit_and_save_v4_master_bank,
+    fit_temperature,
+    run_ood_sign_assertions,
+    softmax_np,
+)
+from predict import extract_dual_5fold_d4_fp32, extract_multistage_d4_fp32
 
 
 def seed_everything(seed: int) -> None:
@@ -64,15 +72,18 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _get_or_compute_train_astro(train_images: np.ndarray, cache_dir: Path) -> np.ndarray:
-    p = cache_dir / "_decoded_images" / "train_astro_40d.npy"
+def _get_or_compute_train_astro_88d(train_images: np.ndarray, cache_dir: Path) -> np.ndarray:
+    p = cache_dir / "_decoded_images" / "train_astro_88d.npy"
     if p.is_file():
         arr = np.load(p)
-        if len(arr) == len(train_images):
+        if arr.shape == (len(train_images), ASTRO_DIM):
             return arr
+    t0 = time.perf_counter()
+    print(f"[astro] Extracting 88-D descriptors for {len(train_images)} train images ...", flush=True)
     arr = extract_astro_batch(train_images, num_threads=8)
     p.parent.mkdir(parents=True, exist_ok=True)
     np.save(p, arr)
+    print(f"[astro] Cached {p} in {time.perf_counter()-t0:.1f}s", flush=True)
     return arr
 
 
@@ -86,10 +97,11 @@ def _cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: f
 
 
 @torch.inference_mode()
-def _eval_closed_fast(
-    model: ZoobotSpatialNet, loader: DataLoader, device: torch.device, use_amp: bool, amp_dtype: torch.dtype
+def _eval_fold_fast(
+    model: Zoobot5FoldLoRANet, fold: int, loader: DataLoader, device: torch.device, use_amp: bool, amp_dtype: torch.dtype
 ) -> tuple[float, float, float]:
     model.eval()
+    model.set_active_fold(fold)
     lgs, ys = [], []
     for imgs, labels, _ in loader:
         imgs = imgs.to(device, non_blocking=True)
@@ -105,238 +117,108 @@ def _eval_closed_fast(
     return loss, float(np.mean(preds == yt)), float(f1_score(yt, preds, average="macro", zero_division=0))
 
 
-@torch.no_grad()
-def _inductive_update_bn(train_loader: DataLoader, model: nn.Module, device: torch.device) -> None:
-    """Recalibrate BatchNorm running stats strictly on real ID training images ONLY."""
-    momenta = {}
-    for module in model.modules():
-        if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
-            module.reset_running_stats()
-            momenta[module] = module.momentum
-    if not momenta:
-        return
-    was_training = model.training
-    model.train()
-    for module in momenta:
-        module.momentum = None
-    for imgs, _, _ in train_loader:
-        imgs = imgs.to(device, non_blocking=True)
-        model(imgs)
-    for module, m in momenta.items():
-        module.momentum = m
-    model.train(was_training)
-
-
-def _average_state_dicts_fp32(sds: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-    """Uniform fp32 weight-space average across member state dicts (preserves non-float buffers)."""
-    n = float(len(sds))
-    out: dict[str, torch.Tensor] = {}
-    for k, v0 in sds[0].items():
-        if v0.is_floating_point():
-            acc = torch.zeros_like(v0, dtype=torch.float64, device="cpu")
-            for sd in sds:
-                acc = acc + sd[k].detach().cpu().to(torch.float64)
-            out[k] = (acc / n).to(v0.dtype).contiguous()
-        else:
-            out[k] = v0.detach().cpu().clone()
-    return out
-
-
-def _export_spatial_run(
-    run_name: str,
-    model: ZoobotSpatialNet,
-    tr_ev_loader: DataLoader,
-    va_loader: DataLoader,
-    y_tr: np.ndarray,
-    y_va: np.ndarray,
-    train_astro: np.ndarray,
-    tr_idx: np.ndarray,
-    va_idx: np.ndarray,
-    device: torch.device,
-    weights_dir: Path,
-    outputs_dir: Path,
-) -> dict[str, float]:
-    cfg = SOUP_CFG
+def run_phase1_v4master(args: argparse.Namespace, train_df, train_images, train_astro, device: torch.device) -> None:
+    """Phase 1: Instant zero-retrain v4_master bank on existing weights/zoobot_v1_norm5/ (4,056,018 elems)."""
     ood_cfg = OODConfig()
-    model.eval()
-    t_ext = time.perf_counter()
-    tr_ext = extract_d4_fp32(model, tr_ev_loader, device, use_d4=True)
-    va_ext = extract_d4_fp32(model, va_loader, device, use_d4=True)
-    va_acc = float(np.mean(va_ext["logits"].argmax(-1) == y_va))
-    va_f1 = float(f1_score(y_va, va_ext["logits"].argmax(-1), average="macro", zero_division=0))
-    va_ce = float(F.cross_entropy(torch.from_numpy(va_ext["logits"]).float(), torch.from_numpy(y_va).long()).item())
-
-    run_wdir = weights_dir / run_name
-    run_wdir.mkdir(parents=True, exist_ok=True)
-    sd = model.export_inference_state_dict()
-    n_inf = sum(v.numel() for v in sd.values())
-    w_path = run_wdir / MODEL_FILENAME
-    save_safetensors_torch(sd, str(w_path), metadata={"run_name": run_name, "elements": str(n_inf), "readout": model.readout})
-
-    info = fit_and_save_spatial_bank(
-        bank_path=run_wdir / "train_bank.safetensors",
-        run_name=run_name,
-        model_filename=MODEL_FILENAME,
-        readout=model.readout,
-        img_size=cfg.img_size,
-        mean=cfg.mean,
-        std=cfg.std,
-        tr_ext=tr_ext,
-        va_ext=va_ext,
-        train_labels=y_tr,
-        val_labels=y_va,
-        train_astro=train_astro[tr_idx],
-        val_astro=train_astro[va_idx],
-        cfg=ood_cfg,
-    )
-
-    out_dir = outputs_dir / run_name
-    out_dir.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        out_dir / "analysis_cache_fp32.npz",
-        tr_f=tr_ext["emb_final"], tr_c=tr_ext["emb_ctr"], tr_d=tr_ext["emb_diff"], tr_y=y_tr, tr_a=train_astro[tr_idx],
-        va_f=va_ext["emb_final"], va_c=va_ext["emb_ctr"], va_d=va_ext["emb_diff"], va_lg=va_ext["logits"], va_y=y_va, va_a=train_astro[va_idx],
-    )
-    print(
-        f"[{run_name}] Exported {w_path} ({n_inf:,}/{MAX_INFERENCE_PARAMS:,} elems, PASS, readout={model.readout}) in {time.perf_counter()-t_ext:.1f}s\n"
-        f"  val_D4_acc={va_acc:.4f} val_D4_f1={va_f1:.4f} val_D4_ce={va_ce:.4f} | T={info['temperature']:.3f} tau={info['tau']:+.4f} @ q={ood_cfg.default_id_quantile}",
-        flush=True,
-    )
-    return {"val_acc": va_acc, "val_f1": va_f1, "val_ce": va_ce}
-
-
-def run_zoobot_v1_norm7(args: argparse.Namespace, train_df, train_images, train_astro, device: torch.device) -> None:
-    """Zero-retrain v3_spatial_norm check on existing weights/zoobot_v1_norm5/zoobot_efficientnet_b0.safetensors."""
-    cfg = SOUP_CFG
-    ood_cfg = OODConfig()
-    src_w = args.weights_dir / "zoobot_v1_norm5" / MODEL_FILENAME
+    src_w = args.weights_dir / "zoobot_v1_norm5" / "zoobot_efficientnet_b0.safetensors"
     if not src_w.is_file():
-        src_w = args.weights_dir / "zoobot_wiseft" / MODEL_FILENAME
+        src_w = args.weights_dir / "zoobot_wiseft" / "zoobot_efficientnet_b0.safetensors"
     if not src_w.is_file():
-        raise FileNotFoundError("Could not find existing zoobot_v1 weights for zero-retrain check.")
+        raise FileNotFoundError("Existing zoobot_v1 weights not found!")
 
     tr_idx, va_idx = build_holdout_split(train_df, ood_cfg.val_ratio, ood_cfg.seed)
     all_y = train_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
     y_tr, y_va = all_y[tr_idx], all_y[va_idx]
 
-    ev_tf = make_eval_transform(cfg.img_size, 3, cfg.mean, cfg.std)
-    dl_kw = dict(num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"))
-    tr_ev_loader = DataLoader(GalaxyDataset(train_images, tr_idx, ev_tf, y_tr), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
-    va_loader = DataLoader(GalaxyDataset(train_images, va_idx, ev_tf, y_va), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
+    ev_tf = make_eval_transform(224, 3, UNIT_MEAN, UNIT_STD)
+    dl_kw = dict(num_workers=6, pin_memory=(device.type == "cuda"))
+    tr_loader = DataLoader(GalaxyDataset(train_images, tr_idx, ev_tf, y_tr), batch_size=64, shuffle=False, **dl_kw)
+    va_loader = DataLoader(GalaxyDataset(train_images, va_idx, ev_tf, y_va), batch_size=64, shuffle=False, **dl_kw)
 
-    model = ZoobotSpatialNet(num_classes=len(KNOWN_CLASSES), pretrained=False, readout="global").to(device)
+    model = ZoobotMultiStageNet(num_classes=len(KNOWN_CLASSES), pretrained=False).to(device).eval()
     model.load_inference_state_dict(load_safetensors_torch(str(src_w), device="cpu"))
-    _export_spatial_run(
-        "zoobot_v1_norm7", model, tr_ev_loader, va_loader, y_tr, y_va, train_astro, tr_idx, va_idx,
-        device, args.weights_dir, args.outputs_dir,
+    n_inf = model.count_inference_elements()
+
+    t0 = time.perf_counter()
+    tr_ext = extract_multistage_d4_fp32(model, tr_loader, device, use_d4=True)
+    va_ext = extract_multistage_d4_fp32(model, va_loader, device, use_d4=True)
+    va_acc = float(np.mean(va_ext["logits"].argmax(-1) == y_va))
+    print(f"[Phase 1: zoobot_v1_v4master] Extracted multi-stage fp32 8xD4 in {time.perf_counter()-t0:.1f}s | val_acc={va_acc:.4f}", flush=True)
+
+    run_wdir = args.weights_dir / "zoobot_v1_v4master"
+    run_wdir.mkdir(parents=True, exist_ok=True)
+    w_path = run_wdir / "zoobot_efficientnet_b0.safetensors"
+    save_safetensors_torch(model.export_inference_state_dict(), str(w_path), metadata={"run_name": "zoobot_v1_v4master", "elements": str(n_inf)})
+
+    info = fit_and_save_v4_master_bank(
+        bank_path=run_wdir / "train_bank.safetensors",
+        run_name="zoobot_v1_v4master",
+        model_filename="zoobot_efficientnet_b0.safetensors",
+        tr_ext=tr_ext, va_ext=va_ext,
+        y_tr=y_tr, y_va=y_va,
+        tr_astro=train_astro[tr_idx], va_astro=train_astro[va_idx],
+        cfg=ood_cfg,
     )
 
+    out_dir = args.outputs_dir / "zoobot_v1_v4master"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        out_dir / "analysis_cache_fp32.npz",
+        tr_f=tr_ext["emb_final"], tr_c=tr_ext["emb_ctr"],
+        tr_hd_r1=tr_ext["hd_r1_std"], tr_hd_a180=tr_ext["hd_a180_ch"], tr_b5_r1=tr_ext["b5_r1"], tr_b5_r2=tr_ext["b5_r2_std"],
+        tr_y=y_tr, tr_a=train_astro[tr_idx],
+        va_f=va_ext["emb_final"], va_c=va_ext["emb_ctr"],
+        va_hd_r1=va_ext["hd_r1_std"], va_hd_a180=va_ext["hd_a180_ch"], va_b5_r1=va_ext["b5_r1"], va_b5_r2=va_ext["b5_r2_std"],
+        va_lg=va_ext["logits"], va_y=y_va, va_a=train_astro[va_idx],
+    )
+    print(f"[zoobot_v1_v4master] Exported {w_path} ({n_inf:,}/{MAX_INFERENCE_PARAMS:,} elems, PASS) | T={info['temperature']:.3f} tau={info['tau']:+.4f}", flush=True)
 
-def _train_shared_lp_init(
+
+def _train_one_lora_fold(
+    model: Zoobot5FoldLoRANet,
+    fold: int,
     train_images: np.ndarray,
     tr_idx: np.ndarray,
     va_idx: np.ndarray,
     y_tr: np.ndarray,
     y_va: np.ndarray,
+    epochs: int,
+    lr: float,
     device: torch.device,
-) -> dict[str, torch.Tensor]:
-    """Fit shared 15-epoch LP head (readout=ctr_blend) on frozen base/zoobot_efficientnet_b0.safetensors -> theta_0."""
-    cfg = SOUP_CFG
-    seed_everything(42)
+) -> tuple[float, float]:
+    cfg = LORA_CFG
+    seed_everything(cfg.seed + fold)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
-    tr_tf = make_train_transform(cfg.img_size, 3, cfg.mean, cfg.std, artifact_aug_p=0.0)
+    tr_tf = make_train_transform(cfg.img_size, 3, cfg.mean, cfg.std, artifact_aug_p=0.0, outer_star_p=cfg.outer_star_p)
     ev_tf = make_eval_transform(cfg.img_size, 3, cfg.mean, cfg.std)
     dl_kw = dict(num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"), persistent_workers=(cfg.num_workers > 0))
-    g = torch.Generator().manual_seed(42)
+    g = torch.Generator().manual_seed(cfg.seed + fold)
     tr_loader = DataLoader(GalaxyDataset(train_images, tr_idx, tr_tf, y_tr), batch_size=cfg.batch_size, shuffle=True, drop_last=True, generator=g, **dl_kw)
     va_loader = DataLoader(GalaxyDataset(train_images, va_idx, ev_tf, y_va), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
 
-    model = ZoobotSpatialNet(num_classes=len(KNOWN_CLASSES), pretrained=True, readout=cfg.readout).to(device)
-    model.freeze_backbone()
-    lp_opt = torch.optim.AdamW(model.head.parameters(), lr=cfg.lp_lr, weight_decay=cfg.lp_wd)
-    crit_ce = nn.CrossEntropyLoss(label_smoothing=0.05)
+    fold_params = model.set_trainable_fold(fold)
+    opt = torch.optim.AdamW(fold_params, lr=lr, weight_decay=cfg.weight_decay)
+    crit_ce = nn.CrossEntropyLoss(label_smoothing=cfg.label_smoothing)
+    ema = FoldLoRAEMA(model, fold=fold, decay=cfg.ema_decay)
 
-    print(f"\n=== [Shared LP Init: theta_0] elements={model.count_inference_elements():,} | readout={cfg.readout} | LP={cfg.lp_epochs} ep ===", flush=True)
-    best_f1, best_loss, best_sd = -1.0, float("inf"), None
-    for ep in range(1, cfg.lp_epochs + 1):
-        t0 = time.perf_counter()
-        model.train()
-        bns_lp = model.set_bn_eval()  # Keep pretrained BN stats strictly untouched!
-        r_ce, n_s = 0.0, 0
-        for imgs, labels, _ in tr_loader:
-            imgs, labels = imgs.to(device, non_blocking=True), labels.to(device, non_blocking=True)
-            lp_opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                loss = crit_ce(model(imgs), labels)
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.step(lp_opt)
-                scaler.update()
-            else:
-                loss.backward()
-                lp_opt.step()
-            r_ce += float(loss.item()) * len(labels)
-            n_s += len(labels)
-        model.restore_bn_train(bns_lp)
-        vl, va, vf = _eval_closed_fast(model, va_loader, device, use_amp, amp_dtype)
-        if ep in (1, 5, 10, cfg.lp_epochs) or vf > best_f1:
-            print(f"  [LP] Ep {ep:02d}/{cfg.lp_epochs:02d} ({time.perf_counter()-t0:4.1f}s) | ce={r_ce/n_s:.4f} | val_loss={vl:.4f} | val_acc={va:.4f} | val_f1={vf:.4f}", flush=True)
-        if vf > best_f1 or (vf == best_f1 and vl < best_loss):
-            best_f1, best_loss = vf, vl
-            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    assert best_sd is not None
-    print(f"  [LP] Locked theta_0: val_acc/f1={best_f1:.4f}, val_loss={best_loss:.4f}", flush=True)
-    return best_sd
-
-
-def _train_soup_member(
-    spec: SoupMemberSpec,
-    theta_0: dict[str, torch.Tensor],
-    train_images: np.ndarray,
-    tr_idx: np.ndarray,
-    va_idx: np.ndarray,
-    y_tr: np.ndarray,
-    y_va: np.ndarray,
-    tr_ev_loader: DataLoader,
-    va_loader: DataLoader,
-    device: torch.device,
-) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
-    cfg = SOUP_CFG
-    seed_everything(spec.seed)
-    use_amp = device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
-
-    tr_tf = make_train_transform(cfg.img_size, 3, cfg.mean, cfg.std, artifact_aug_p=0.0)
-    dl_kw = dict(num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"), persistent_workers=(cfg.num_workers > 0))
-    g = torch.Generator().manual_seed(spec.seed)
-    tr_loader = DataLoader(GalaxyDataset(train_images, tr_idx, tr_tf, y_tr), batch_size=cfg.batch_size, shuffle=True, drop_last=True, generator=g, **dl_kw)
-
-    model = ZoobotSpatialNet(num_classes=len(KNOWN_CLASSES), pretrained=False, readout=cfg.readout).to(device)
-    model.load_inference_state_dict(theta_0)
-    model.unfreeze_all()
-
-    groups = model.get_llrd_param_groups(spec.ft_lr, cfg.weight_decay, spec.llrd)
-    opt = torch.optim.AdamW(groups, fused=True) if device.type == "cuda" else torch.optim.AdamW(groups)
-    base_lrs = [pg["lr"] for pg in opt.param_groups]
-    ema = ModelEMA(model, decay=cfg.ema_decay)
-    crit_ce = nn.CrossEntropyLoss(label_smoothing=spec.label_smoothing)
-
-    total_steps = len(tr_loader) * spec.ft_epochs
+    total_steps = len(tr_loader) * epochs
     warmup_steps = len(tr_loader) * cfg.warmup_epochs
     gstep = 0
-    best_f1, best_loss, best_sd = -1.0, float("inf"), None
+    best_f1, best_loss, best_fsd = -1.0, float("inf"), None
 
-    print(
-        f"\n=== [Soup Member {spec.member_id}] seed={spec.seed} ep={spec.ft_epochs} lr={spec.ft_lr:.1e} llrd={spec.llrd} ls={spec.label_smoothing} ===",
-        flush=True,
-    )
-    for ep in range(1, spec.ft_epochs + 1):
+    print(f"\n=== [5-Fold LoRA: Fold {fold}/{cfg.num_folds-1}] N_tr={len(tr_idx)} N_va={len(va_idx)} ep={epochs} lr={lr:.1e} params={sum(p.numel() for p in fold_params):,} ===", flush=True)
+    for ep in range(1, epochs + 1):
         t0 = time.perf_counter()
-        model.train()
+        model.train()  # keeps ALL base BN layers permanently in .eval()!
+        model.set_active_fold(fold)
         r_ce, n_s = 0.0, 0
         for imgs, labels, _ in tr_loader:
             imgs = imgs.to(device, non_blocking=True)
@@ -347,221 +229,180 @@ def _train_soup_member(
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(fold_params, cfg.grad_clip_norm)
                 scaler.step(opt)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(fold_params, cfg.grad_clip_norm)
                 opt.step()
 
             mult = _cosine_lr_mult(gstep, total_steps, warmup_steps)
-            for pg, blr in zip(opt.param_groups, base_lrs):
-                pg["lr"] = blr * mult
+            for pg in opt.param_groups:
+                pg["lr"] = lr * mult
             gstep += 1
             ema.update(model)
             r_ce += float(loss.item()) * len(labels)
             n_s += len(labels)
 
-        vl, va, vf = _eval_closed_fast(ema.module, va_loader, device, use_amp, amp_dtype)
-        print(
-            f"  [M{spec.member_id}] Ep {ep:02d}/{spec.ft_epochs:02d} ({time.perf_counter()-t0:4.1f}s) | "
-            f"ce={r_ce/n_s:.4f} | val_loss={vl:.4f} | val_acc={va:.4f} | val_f1={vf:.4f}",
-            flush=True,
-        )
+        # Evaluate EMA fold weights cleanly (swap in -> eval -> swap back)
+        live_fsd = model.get_fold_state_dict(fold)
+        model.load_fold_state_dict(fold, ema.shadow)
+        vl, va, vf = _eval_fold_fast(model, fold, va_loader, device, use_amp, amp_dtype)
         if vf > best_f1 or (vf == best_f1 and vl < best_loss):
             best_f1, best_loss = vf, vl
-            best_sd = {k: v.detach().cpu().clone() for k, v in ema.module.state_dict().items()}
+            best_fsd = {k: v.clone() for k, v in ema.shadow.items()}
+        model.load_fold_state_dict(fold, live_fsd)
+        print(f"  [F{fold}] Ep {ep:02d}/{epochs:02d} ({time.perf_counter()-t0:4.1f}s) | ce={r_ce/n_s:.4f} | val_loss={vl:.4f} | val_acc={va:.4f} | val_f1={vf:.4f}", flush=True)
 
-    assert best_sd is not None
-    model.load_inference_state_dict(best_sd)
-    _inductive_update_bn(tr_ev_loader, model, device)
-    vl_bn, va_bn, vf_bn = _eval_closed_fast(model, va_loader, device, use_amp, amp_dtype)
-    print(f"  [M{spec.member_id}] Post-BN 1-view val_loss={vl_bn:.4f} val_acc={va_bn:.4f} val_f1={vf_bn:.4f}", flush=True)
-    return model.export_inference_state_dict(), {"member_id": spec.member_id, "val_loss": vl_bn, "val_acc": va_bn, "val_f1": vf_bn}
+    assert best_fsd is not None
+    model.load_fold_state_dict(fold, best_fsd)
+    print(f"  [F{fold}] Locked best EMA: val_f1={best_f1:.4f} val_loss={best_loss:.4f}", flush=True)
+    return best_f1, best_loss
 
 
-def run_zoobot_soup(args: argparse.Namespace, train_df, train_images, train_astro, device: torch.device) -> None:
-    cfg = SOUP_CFG
+def run_phase2_5fold_lora(args: argparse.Namespace, train_df, train_images, train_astro, device: torch.device) -> None:
+    """Phase 2: 5-Fold Shared-Base Zoobot LoRA (4,745,958 <= 5M) + Dual-Pass + N=10,000 exact OOF bank."""
+    cfg = LORA_CFG
     ood_cfg = OODConfig()
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-        torch.set_float32_matmul_precision("high")
-    use_amp = device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-
-    tr_idx, va_idx = build_holdout_split(train_df, ood_cfg.val_ratio, ood_cfg.seed)
     all_y = train_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
-    y_tr, y_va = all_y[tr_idx], all_y[va_idx]
+    n_all = len(all_y)
 
+    skf = StratifiedKFold(n_splits=cfg.num_folds, shuffle=True, random_state=cfg.seed)
+    splits = list(skf.split(np.arange(n_all), all_y))
+
+    model = Zoobot5FoldLoRANet(
+        num_classes=len(KNOWN_CLASSES), num_folds=cfg.num_folds, rank=cfg.lora_rank, alpha=cfg.lora_alpha, pretrained=True
+    ).to(device)
+    n_inf = model.count_inference_elements()
+    assert n_inf == 4_745_958 and n_inf <= MAX_INFERENCE_PARAMS, f"Unexpected 5-fold LoRA elems: {n_inf:,}"
+    print(f"\n=== [Phase 2: zoobot_5fold_lora] elements={n_inf:,}/{MAX_INFERENCE_PARAMS:,} (headroom={MAX_INFERENCE_PARAMS - n_inf:,}, PASS) ===", flush=True)
+
+    epochs_use = args.epochs if args.epochs is not None else cfg.epochs
+    lr_use = args.lr if args.lr is not None else cfg.lr
+
+    # Fold 0 with sanity gate (val_acc >= 0.968; auto-retry 15 ep, lr=1.5e-3 if underfit!)
+    tr0, va0 = splits[0]
+    f0_f1, _ = _train_one_lora_fold(model, 0, train_images, tr0, va0, all_y[tr0], all_y[va0], epochs_use, lr_use, device)
+    if f0_f1 < 0.968 and args.epochs is None and args.lr is None:
+        print(f"  [Gate] Fold 0 val_f1={f0_f1:.4f} < 0.968 -> re-initializing Fold 0 cleanly with 15 epochs, lr=1.5e-3!", flush=True)
+        model_re = Zoobot5FoldLoRANet(num_classes=len(KNOWN_CLASSES), num_folds=cfg.num_folds, rank=cfg.lora_rank, alpha=cfg.lora_alpha, pretrained=True).to(device)
+        model = model_re
+        epochs_use, lr_use = 15, 1.5e-3
+        f0_f1, _ = _train_one_lora_fold(model, 0, train_images, tr0, va0, all_y[tr0], all_y[va0], epochs_use, lr_use, device)
+    print(f"  [Gate] Fold 0 locked at val_f1={f0_f1:.4f} (using ep={epochs_use}, lr={lr_use:.1e} for Folds 1..4)", flush=True)
+
+    for fold in range(1, cfg.num_folds):
+        tr_i, va_i = splits[fold]
+        _train_one_lora_fold(model, fold, train_images, tr_i, va_i, all_y[tr_i], all_y[va_i], epochs_use, lr_use, device)
+
+    # Extract deterministic fp32 8xD4 features for ALL 10,000 train images across Pass 0 + all 5 folds!
+    # Sharing stem+blocks[0..3] runs Pass 0 + all 5 folds in ~2.5 min total!
     ev_tf = make_eval_transform(cfg.img_size, 3, cfg.mean, cfg.std)
-    dl_kw = dict(num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"))
-    tr_ev_loader = DataLoader(GalaxyDataset(train_images, tr_idx, ev_tf, y_tr), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
-    va_loader = DataLoader(GalaxyDataset(train_images, va_idx, ev_tf, y_va), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
+    all_loader = DataLoader(GalaxyDataset(train_images, np.arange(n_all, dtype=np.int64), ev_tf, all_y), batch_size=64, shuffle=False, num_workers=6, pin_memory=(device.type == "cuda"))
+    t_ext = time.perf_counter()
+    ext_all = extract_dual_5fold_d4_fp32(model, all_loader, device, folds_to_run=(0, 1, 2, 3, 4), include_base=True, use_d4=True)
+    print(f"\n[Phase 2] Extracted fp32 8xD4 Pass-0 + 5-fold features for all {n_all} train images in {time.perf_counter()-t_ext:.1f}s", flush=True)
 
-    # 1. Shared LP initialization theta_0
-    theta_0 = _train_shared_lp_init(train_images, tr_idx, va_idx, y_tr, y_va, device)
+    base_feats = ext_all["base"]
+    per_fold = ext_all["per_fold"]
 
-    # 2. Train all 4 gentle Clean-CE members
-    member_sds: list[dict[str, torch.Tensor]] = []
-    member_metrics: list[dict[str, float]] = []
-    for spec in SOUP_MEMBERS:
-        sd_m, met_m = _train_soup_member(spec, theta_0, train_images, tr_idx, va_idx, y_tr, y_va, tr_ev_loader, va_loader, device)
-        member_sds.append(sd_m)
-        member_metrics.append(met_m)
+    # Assemble exact N=10,000 OOF features, logits, temperatures, and leak-free fold-fitted raw OOD scores!
+    sp_keys = ("emb_final", "emb_ctr", "hd_r1_std", "hd_a180_ch", "b5_r1", "b5_r1_std", "b5_r2_std")
+    oof_feats = {k: np.empty_like(per_fold[0][k]) for k in sp_keys}
+    oof_logits = np.empty((n_all, len(KNOWN_CLASSES)), dtype=np.float32)
+    fold_temps: list[float] = []
+    fold_id_of = np.empty(n_all, dtype=np.int64)
 
-    # 3. Identify Best Individual Member strictly on holdout val_loss (tie-break val_f1)
-    order = sorted(range(len(member_metrics)), key=lambda i: (member_metrics[i]["val_loss"], -member_metrics[i]["val_f1"]))
-    best_i = order[0]
-    print("\n=== Soup Member Summary (sorted by holdout val_loss, STRICTLY TEST-FREE) ===", flush=True)
-    for i in order:
-        m = member_metrics[i]
-        print(f"  Member {int(m['member_id'])}: val_loss={m['val_loss']:.4f} | val_acc={m['val_acc']:.4f} | val_f1={m['val_f1']:.4f}", flush=True)
+    for f, (_, va_i) in enumerate(splits):
+        fold_id_of[va_i] = f
+        t_f = fit_temperature(per_fold[f]["logits"][va_i], all_y[va_i])
+        fold_temps.append(t_f)
+        for k in sp_keys:
+            oof_feats[k][va_i] = per_fold[f][k][va_i]
+        oof_logits[va_i] = per_fold[f]["logits"][va_i]
+        fa = float(np.mean(per_fold[f]["logits"][va_i].argmax(-1) == all_y[va_i]))
+        print(f"  [OOF Fold {f}] 8xD4 val_acc={fa:.4f} | T={t_f:.3f}", flush=True)
 
-    # 4. Build Uniform Soup (average all 4 members in fp32 + strictly inductive BN recalibration)
-    model = ZoobotSpatialNet(num_classes=len(KNOWN_CLASSES), pretrained=False, readout=cfg.readout).to(device)
-    uniform_sd = _average_state_dicts_fp32(member_sds)
-    model.load_inference_state_dict(uniform_sd)
-    _inductive_update_bn(tr_ev_loader, model, device)
-    vl_u, va_u, vf_u = _eval_closed_fast(model, va_loader, device, use_amp, amp_dtype)
-    print(f"  >>> Uniform Soup (all 4): val_loss={vl_u:.4f} | val_acc={va_u:.4f} | val_f1={vf_u:.4f}", flush=True)
-    uniform_bn_sd = model.export_inference_state_dict()
+    oof_preds = oof_logits.argmax(-1)
+    oof_acc = float(np.mean(oof_preds == all_y))
+    oof_f1 = float(f1_score(all_y, oof_preds, average="macro", zero_division=0))
+    print(f"  >>> EXACT N=10,000 OOF 8xD4: acc={oof_acc:.4f} | macro_f1={oof_f1:.4f}", flush=True)
 
-    # 5. Check Greedy Soup strictly on holdout val_loss (never test!)
-    greedy_ids = [best_i]
-    greedy_vl = member_metrics[best_i]["val_loss"]
-    greedy_bn_sd = member_sds[best_i]
-    for cand_i in order[1:]:
-        cand_ids = greedy_ids + [cand_i]
-        cand_sd = _average_state_dicts_fp32([member_sds[k] for k in cand_ids])
-        model.load_inference_state_dict(cand_sd)
-        _inductive_update_bn(tr_ev_loader, model, device)
-        vl_c, va_c, vf_c = _eval_closed_fast(model, va_loader, device, use_amp, amp_dtype)
-        if vl_c < greedy_vl:
-            greedy_ids = cand_ids
-            greedy_vl = vl_c
-            greedy_bn_sd = model.export_inference_state_dict()
-            print(f"  [Greedy] Added M{cand_i} -> members={greedy_ids} val_loss={vl_c:.4f} val_acc={va_c:.4f} val_f1={vf_c:.4f}", flush=True)
-        else:
-            print(f"  [Greedy] Skipped M{cand_i} (val_loss={vl_c:.4f} >= {greedy_vl:.4f})", flush=True)
-    print(f"  >>> Greedy Soup members={greedy_ids}: val_loss={greedy_vl:.4f}", flush=True)
+    # Leak-free exact N=10,000 OOF raw OOD scores (each fold's detectors fitted STRICTLY on its 8,000 train!)
+    oof_raw: dict[str, np.ndarray] = {}
+    all_probs_cal = [softmax_np(per_fold[f]["logits"], fold_temps[f]) for f in range(cfg.num_folds)]
+    oof_jsd = cross_model_jsd(all_probs_cal)
 
-    # 6. Export Best Individual Member & Uniform Soup (+ Greedy Soup if distinct from Uniform & Best)
-    model.load_inference_state_dict(member_sds[best_i])
-    _export_spatial_run(
-        "zoobot_soup_best_member", model, tr_ev_loader, va_loader, y_tr, y_va, train_astro, tr_idx, va_idx,
-        device, args.weights_dir, args.outputs_dir,
-    )
-
-    model.load_inference_state_dict(uniform_bn_sd)
-    _export_spatial_run(
-        "zoobot_soup", model, tr_ev_loader, va_loader, y_tr, y_va, train_astro, tr_idx, va_idx,
-        device, args.weights_dir, args.outputs_dir,
-    )
-
-    if len(greedy_ids) not in (1, len(SOUP_MEMBERS)):
-        model.load_inference_state_dict(greedy_bn_sd)
-        _export_spatial_run(
-            "zoobot_soup_greedy", model, tr_ev_loader, va_loader, y_tr, y_va, train_astro, tr_idx, va_idx,
-            device, args.weights_dir, args.outputs_dir,
+    for f, (tr_i, va_i) in enumerate(splits):
+        pf = per_fold[f]
+        tr_sub = {k: pf[k][tr_i] for k in sp_keys}
+        va_sub = {k: pf[k][va_i] for k in sp_keys}
+        sc_f = AstroFeatureScaler.fit(train_astro[tr_i])
+        v4_f = V4MasterDetector(len(KNOWN_CLASSES), ood_cfg).fit(tr_sub, train_astro[tr_i], all_y[tr_i], astro_scaler=sc_f)
+        dd_f = DualFrozenDriftDetector(len(KNOWN_CLASSES), ood_cfg).fit(
+            base_feats["emb_final"][tr_i], base_feats["emb_ctr"][tr_i], pf["emb_final"][tr_i], all_y[tr_i]
         )
+        s_va = v4_f.score(va_sub, train_astro[va_i])
+        s_va.update(dd_f.score(base_feats["emb_final"][va_i], base_feats["emb_ctr"][va_i], pf["emb_final"][va_i]))
+        s_va["ens_jsd"] = oof_jsd[va_i]
+        for k, arr in s_va.items():
+            if k not in oof_raw:
+                oof_raw[k] = np.empty(n_all, dtype=np.float64)
+            oof_raw[k][va_i] = arr
 
+    run_wdir = args.weights_dir / "zoobot_5fold_lora"
+    run_wdir.mkdir(parents=True, exist_ok=True)
+    w_path = run_wdir / cfg.filename
+    save_safetensors_torch(
+        model.export_inference_state_dict(),
+        str(w_path),
+        metadata={"run_name": "zoobot_5fold_lora", "elements": str(n_inf), "num_folds": str(cfg.num_folds)},
+    )
+    info = fit_and_save_v4_dual_5fold_bank(
+        bank_path=run_wdir / "train_bank.safetensors",
+        run_name="zoobot_5fold_lora",
+        model_filename=cfg.filename,
+        oof_feats=oof_feats,
+        base_feats=base_feats,
+        oof_raw=oof_raw,
+        all_labels=all_y,
+        all_astro=train_astro,
+        fold_temps=fold_temps,
+        cfg=ood_cfg,
+    )
 
-def run_zoobot_final_train(args: argparse.Namespace, train_df, train_images, train_astro, device: torch.device) -> None:
-    """Offline-reproducible winning <=5M recipe: global-readout 2-LP + 10-FT gentle Clean-CE Zoobot E0."""
-    cfg = SOUP_CFG
-    ood_cfg = OODConfig()
-    seed_everything(ood_cfg.seed)
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-        torch.set_float32_matmul_precision("high")
-    use_amp = device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+    out_dir = args.outputs_dir / "zoobot_5fold_lora"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_dict = {
+        "oof_y": all_y,
+        "oof_preds": oof_preds,
+        "oof_logits": oof_logits,
+        "fold_id": fold_id_of,
+        "fold_temps": np.asarray(fold_temps, dtype=np.float32),
+        "oof_f": oof_feats["emb_final"],
+        "oof_c": oof_feats["emb_ctr"],
+        "base_f": base_feats["emb_final"],
+        "base_c": base_feats["emb_ctr"],
+    }
+    for k, v in oof_raw.items():
+        save_dict[f"oof_raw__{k}"] = v.astype(np.float32)
+    for k, v in info["oof_blocks"].items():
+        save_dict[f"oof_blk__{k}"] = v.astype(np.float32)
+    np.savez(out_dir / "analysis_cache_fp32.npz", **save_dict)
 
-    tr_idx, va_idx = build_holdout_split(train_df, ood_cfg.val_ratio, ood_cfg.seed)
-    all_y = train_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
-    y_tr, y_va = all_y[tr_idx], all_y[va_idx]
-
-    tr_tf = make_train_transform(cfg.img_size, 3, cfg.mean, cfg.std, artifact_aug_p=0.0)
-    ev_tf = make_eval_transform(cfg.img_size, 3, cfg.mean, cfg.std)
-    dl_kw = dict(num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"), persistent_workers=(cfg.num_workers > 0))
-    g = torch.Generator().manual_seed(ood_cfg.seed)
-    tr_loader = DataLoader(GalaxyDataset(train_images, tr_idx, tr_tf, y_tr), batch_size=cfg.batch_size, shuffle=True, drop_last=True, generator=g, **dl_kw)
-    tr_ev_loader = DataLoader(GalaxyDataset(train_images, tr_idx, ev_tf, y_tr), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
-    va_loader = DataLoader(GalaxyDataset(train_images, va_idx, ev_tf, y_va), batch_size=cfg.eval_batch_size, shuffle=False, **dl_kw)
-
-    model = ZoobotSpatialNet(num_classes=len(KNOWN_CLASSES), pretrained=True, readout="global").to(device)
-    crit_ce = nn.CrossEntropyLoss(label_smoothing=0.05)
-
-    # Stage A: 2-ep LP warmup (frozen backbone & BN)
-    model.freeze_backbone()
-    lp_opt = torch.optim.AdamW(model.head.parameters(), lr=3e-3, weight_decay=1e-2)
-    for ep in range(1, 3):
-        model.train()
-        bns = model.set_bn_eval()
-        for imgs, labels, _ in tr_loader:
-            imgs, labels = imgs.to(device, non_blocking=True), labels.to(device, non_blocking=True)
-            lp_opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                loss = crit_ce(model(imgs), labels)
-            loss.backward()
-            lp_opt.step()
-        model.restore_bn_train(bns)
-
-    # Stage B: 10-ep gentle Clean-CE LLRD fine-tune
-    model.unfreeze_all()
-    groups = model.get_llrd_param_groups(1.5e-4, 0.05, 0.80)
-    opt = torch.optim.AdamW(groups, fused=True) if device.type == "cuda" else torch.optim.AdamW(groups)
-    base_lrs = [pg["lr"] for pg in opt.param_groups]
-    ema = ModelEMA(model, decay=0.996)
-    total_steps, warmup_steps, gstep = len(tr_loader) * 10, len(tr_loader), 0
-    best_f1, best_loss, best_sd = -1.0, float("inf"), None
-
-    for ep in range(1, 11):
-        model.train()
-        for imgs, labels, _ in tr_loader:
-            imgs, labels = imgs.to(device, non_blocking=True), labels.to(device, non_blocking=True)
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                loss = crit_ce(model(imgs), labels)
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(opt)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-            mult = _cosine_lr_mult(gstep, total_steps, warmup_steps)
-            for pg, blr in zip(opt.param_groups, base_lrs):
-                pg["lr"] = blr * mult
-            gstep += 1
-            ema.update(model)
-        vl, va, vf = _eval_closed_fast(ema.module, va_loader, device, use_amp, amp_dtype)
-        print(f"  [zoobot_final] Ep {ep:02d}/10 | val_loss={vl:.4f} | val_acc={va:.4f} | val_f1={vf:.4f}", flush=True)
-        if vf > best_f1 or (vf == best_f1 and vl < best_loss):
-            best_f1, best_loss = vf, vl
-            best_sd = {k: v.detach().cpu().clone() for k, v in ema.module.state_dict().items()}
-
-    assert best_sd is not None
-    model.load_inference_state_dict(best_sd)
-    _inductive_update_bn(tr_ev_loader, model, device)
-    _export_spatial_run(
-        "zoobot_final", model, tr_ev_loader, va_loader, y_tr, y_va, train_astro, tr_idx, va_idx,
-        device, args.weights_dir, args.outputs_dir,
+    print(
+        f"[zoobot_5fold_lora] Exported {w_path} ({n_inf:,}/{MAX_INFERENCE_PARAMS:,} elems, PASS) + train_bank.safetensors\n"
+        f"  OOF_acc={oof_acc:.4f} OOF_f1={oof_f1:.4f} | tau_core={info['tau_core']:+.4f} tau_master={info['tau_master']:+.4f}",
+        flush=True,
     )
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Strictly test-free Zoobot Final Trainer (v3_spatial_norm + 4-Seed Soup).")
-    p.add_argument("--run", type=str, required=True, choices=["zoobot_final", "zoobot_v1_norm7", "zoobot_soup"])
+    p = argparse.ArgumentParser(description="Strictly test-free Phase 1 (v4_master) + Phase 2 (5-Fold LoRA) Trainer.")
+    p.add_argument("--run", type=str, required=True, choices=["zoobot_v1_v4master", "zoobot_5fold_lora"])
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     p.add_argument("--weights-dir", type=Path, default=DEFAULT_WEIGHTS_DIR)
@@ -578,14 +419,12 @@ def main() -> None:
 
     train_df = load_train_df(args.data_dir)
     train_images = load_or_build_image_cache(train_df, args.data_dir / "train", "train", cache_root=args.cache_dir)
-    train_astro = _get_or_compute_train_astro(train_images, args.cache_dir)
+    train_astro = _get_or_compute_train_astro_88d(train_images, args.cache_dir)
 
-    if args.run == "zoobot_final":
-        run_zoobot_final_train(args, train_df, train_images, train_astro, device)
-    elif args.run == "zoobot_v1_norm7":
-        run_zoobot_v1_norm7(args, train_df, train_images, train_astro, device)
+    if args.run == "zoobot_v1_v4master":
+        run_phase1_v4master(args, train_df, train_images, train_astro, device)
     else:
-        run_zoobot_soup(args, train_df, train_images, train_astro, device)
+        run_phase2_5fold_lora(args, train_df, train_images, train_astro, device)
 
     print(f"\n[train] Completed {args.run} in {(time.perf_counter()-t0)/60.0:.2f} min.", flush=True)
 

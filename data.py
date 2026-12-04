@@ -203,6 +203,40 @@ class GalaxyImageTransform:
         return torch.from_numpy(np.ascontiguousarray(out.transpose(2, 0, 1))).float()
 
 
+class OuterStarAug:
+    """Strictly outer-frame foreground PSF star augmentation (p=0.15, radius in [78, 120]px, NEVER inside core)."""
+
+    def __init__(self, p: float = 0.15) -> None:
+        self.p = float(p)
+        yy, xx = np.mgrid[0:256, 0:256].astype(np.float32)
+        self.yy = yy
+        self.xx = xx
+
+    def __call__(self, image_u8: np.ndarray) -> np.ndarray:
+        if self.p <= 0.0 or np.random.random() >= self.p:
+            return image_u8
+        out = image_u8.astype(np.float32)
+        h, w = out.shape[:2]
+        cy, cx = (h - 1) * 0.5, (w - 1) * 0.5
+        ang = float(np.random.uniform(0.0, 2.0 * math.pi))
+        rad = float(np.random.uniform(78.0, 120.0))
+        sy = float(np.clip(cy + rad * math.sin(ang), 4.0, h - 5.0))
+        sx = float(np.clip(cx + rad * math.cos(ang), 4.0, w - 5.0))
+        sig = float(np.random.uniform(1.5, 3.0))
+        amp = float(np.random.uniform(90.0, 220.0))
+        # Natural stellar warm/white color tint (never extreme unnatural neon)
+        tint = np.array(
+            [np.random.uniform(0.85, 1.0), np.random.uniform(0.85, 1.0), np.random.uniform(0.80, 1.0)],
+            dtype=np.float32,
+        )
+        y0, y1 = max(0, int(sy - 5 * sig)), min(h, int(sy + 5 * sig) + 1)
+        x0, x1 = max(0, int(sx - 5 * sig)), min(w, int(sx + 5 * sig) + 1)
+        d2 = (self.yy[y0:y1, x0:x1] - sy) ** 2 + (self.xx[y0:y1, x0:x1] - sx) ** 2
+        psf = np.exp(-0.5 * d2 / (sig * sig)) * amp
+        out[y0:y1, x0:x1] += psf[:, :, None] * tint[None, None, :]
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
 def make_train_transform(
     img_size: int,
     in_chans: int,
@@ -210,6 +244,7 @@ def make_train_transform(
     std: Sequence[float],
     asinh_alpha: float = 10.0,
     artifact_aug_p: float = 0.0,
+    outer_star_p: float = 0.0,
 ) -> Callable[[np.ndarray], torch.Tensor]:
     ops: list = [
         A.RandomRotate90(p=1.0),
@@ -226,13 +261,14 @@ def make_train_transform(
     ]
     if img_size != 256:
         ops.append(A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_CUBIC))
+    aug = OuterStarAug(p=outer_star_p) if outer_star_p > 0.0 else (TelescopeArtifactAug(p=artifact_aug_p) if artifact_aug_p > 0.0 else None)
     return GalaxyImageTransform(
         spatial=A.Compose(ops),
         in_chans=in_chans,
         mean=mean,
         std=std,
         asinh_alpha=asinh_alpha,
-        artifact_aug=TelescopeArtifactAug(p=artifact_aug_p) if artifact_aug_p > 0.0 else None,
+        artifact_aug=aug,
     )
 
 
