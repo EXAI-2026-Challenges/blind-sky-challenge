@@ -9,14 +9,13 @@ import time
 
 from config import DEFAULT_CACHE_DIR, DEFAULT_DATA_DIR
 from v5.common import load_test_bundle, load_train_bundle
-from v5.teachers import download_teacher
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
-    p.add_argument("--teachers", default="nano", help="comma list (nano, base) or empty")
+    p.add_argument("--teachers", default="", help="BANNED in the final submission; kept only for the v5 record (comma list nano,base or empty)")
     a = p.parse_args()
     t0 = time.perf_counter()
     tr = load_train_bundle(a.data_dir, a.cache_dir)
@@ -25,6 +24,7 @@ def main() -> None:
     te = load_test_bundle(a.data_dir, a.cache_dir)
     print(f"[prepare] test: {te['images'].shape}", flush=True)
     for n in [s.strip() for s in a.teachers.split(",") if s.strip()]:
+        from v5.teachers import download_teacher  # lazy: the final path never imports teacher code
         print(f"[prepare] teacher {n} -> {download_teacher(n)}", flush=True)
     print(f"[prepare] done in {time.perf_counter()-t0:.0f}s", flush=True)
 

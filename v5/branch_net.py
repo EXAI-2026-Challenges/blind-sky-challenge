@@ -113,6 +113,8 @@ class MultiBranchZoobot(nn.Module):
         self.num_features = int(plain.num_features)
         self.branch_heads = nn.ModuleDict()
         self.branch_specs: dict[str, dict[str, Any]] = {}
+        # view-key -> branch used to produce it. "T" is the pass that owns logits + S_v4 (default: the base pass).
+        self.roles: dict[str, str | None] = {"T": None}
         convs = [(n, m) for n, m in self.backbone.named_modules() if isinstance(m, nn.Conv2d)]
         bns = [(n, m) for n, m in self.backbone.named_modules() if isinstance(m, nn.BatchNorm2d)]
         self._convs: list[BranchConv2d] = []
@@ -142,6 +144,17 @@ class MultiBranchZoobot(nn.Module):
             self.branch_heads[name] = nn.Linear(self.num_features, num_classes)
         self.branch_specs[name] = dict(rank=rank, alpha=alpha, dw_delta=dw_delta, stem_delta=stem_delta,
                                        own_bn=own_bn, head=head, num_classes=num_classes)
+        self.roles[name] = name
+
+    def set_roles(self, roles: dict[str, str | None]) -> None:
+        assert "T" in roles, "roles must define the T view"
+        for v, b in roles.items():
+            assert b is None or b in self.branch_specs, (v, b)
+        self.roles = dict(roles)
+
+    @property
+    def views(self) -> list[str]:
+        return [v for v in self.roles if v != "T"]
 
     def branch_parameters(self, name: str) -> dict[str, list[nn.Parameter]]:
         groups: dict[str, list[nn.Parameter]] = {"lora": [], "dense": [], "bn": [], "head": []}
@@ -197,7 +210,8 @@ class MultiBranchZoobot(nn.Module):
         n = sum(v.numel() for v in sd.values())
         if n > MAX_INFERENCE_PARAMS:
             raise RuntimeError(f"Compliance violation: {n:,} > {MAX_INFERENCE_PARAMS:,}")
-        meta = {"format": "v5_multibranch", "branch_specs": json.dumps(self.branch_specs), "elements": str(n)}
+        meta = {"format": "v5_multibranch", "branch_specs": json.dumps(self.branch_specs),
+                "roles": json.dumps(self.roles), "elements": str(n)}
         return sd, meta
 
     @classmethod
@@ -208,6 +222,8 @@ class MultiBranchZoobot(nn.Module):
         net = cls(ZoobotMultiStageNet(num_classes=5, pretrained=False))
         for name, spec in json.loads(meta["branch_specs"]).items():
             net.add_branch(name, **spec)
+        if "roles" in meta:
+            net.set_roles(json.loads(meta["roles"]))
         net.load_state_dict(sd, strict=True)
         return net
 

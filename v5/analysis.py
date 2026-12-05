@@ -374,65 +374,8 @@ def combine(ctx: Ctx, cues: list[dict], weights: list[float]) -> dict:
 # Phase 3: nuisance factors (things that should NOT drive the score)
 # ---------------------------------------------------------------------------
 
-_YY, _XX = np.mgrid[0:256, 0:256].astype(np.float32)
-_RR = np.hypot(_YY - 127.5, _XX - 127.5)
-_BORDER = _RR >= 112
-_FRAME = (_YY < 10) | (_YY >= 246) | (_XX < 10) | (_XX >= 246)
-
-
-def _nuisance_one(img: np.ndarray) -> list[float]:
-    g = img.astype(np.float32).mean(-1)
-    sky = float(np.median(g[_BORDER]))
-    mad = float(np.median(np.abs(g[_BORDER] - sky))) * 1.4826 + 0.5
-    res = cv2.GaussianBlur(g - sky, (5, 5), 1.0)
-    pos = np.maximum(res, 0.0)
-    tot = float(pos.sum()) + 1e-6
-    mask = (res > 3.0 * mad).astype(np.uint8)
-    n, lab, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    main = int(lab[128, 128]) if lab[128, 128] > 0 else (int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1 if n > 1 else 0)
-    n_pt = n_nb = 0
-    for i in range(1, n):
-        if i == main:
-            continue
-        area = stats[i, cv2.CC_STAT_AREA]
-        r = float(np.hypot(cents[i][0] - 127.5, cents[i][1] - 127.5))
-        if 4 <= area <= 120 and r > 40:
-            n_pt += 1
-        elif area > 120:
-            n_nb += 1
-    if main > 0:
-        x0, y0, w, h, area_m = stats[main]
-        trunc = float(x0 == 0 or y0 == 0 or x0 + w >= 256 or y0 + h >= 256)
-        cx, cy = cents[main]
-        off = float(np.hypot(cx - 127.5, cy - 127.5))
-        main_frac = float(pos[lab == main].sum()) / tot
-    else:
-        trunc, off, main_frac, area_m = 0.0, 0.0, 0.0, 0
-    corners = [np.median(g[:24, :24]), np.median(g[:24, -24:]), np.median(g[-24:, :24]), np.median(g[-24:, -24:])]
-    outer_peak = float(res[_RR > 60].max()) / (float(res[_RR <= 20].max()) + 1e-3)
-    rgb = img.astype(np.float32)
-    w8 = pos[..., None] / tot
-    color = float(np.log((np.sum(rgb[..., 0:1] * w8) + 1) / (np.sum(rgb[..., 2:3] * w8) + 1)))
-    return [sky, mad, np.log1p(tot), float(np.log1p(area_m)), off, trunc, float(pos[_FRAME].sum()) / tot,
-            float(n_pt), float(n_nb), main_frac, outer_peak, (max(corners) - min(corners)) / mad, color]
-
-
-NUISANCE_COLS = ["sky_level", "sky_noise", "log_flux", "log_main_area", "centre_offset_px", "edge_truncated",
-                 "frame_flux_frac", "n_point_sources", "n_neighbours", "main_flux_frac", "outer_peak_ratio",
-                 "sky_gradient", "red_blue_color"]
-
-
-def nuisance_features(images: np.ndarray, cache: Path | None = None, threads: int | None = None) -> pd.DataFrame:
-    if cache is not None and cache.is_file():
-        arr = np.load(cache)
-        if arr.shape == (len(images), len(NUISANCE_COLS)):
-            return pd.DataFrame(arr, columns=NUISANCE_COLS)
-    with ThreadPoolExecutor(threads or os.cpu_count() or 4) as ex:
-        arr = np.asarray(list(ex.map(_nuisance_one, (images[i] for i in range(len(images))), chunksize=64)), np.float32)
-    if cache is not None:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        np.save(cache, arr)
-    return pd.DataFrame(arr, columns=NUISANCE_COLS)
+# nuisance feature extraction lives in v5/cues.py (shared with the production path)
+from v5.cues import NUISANCE_COLS, nuisance_features  # noqa: E402
 
 
 def nuisance_leaks(ctx: Ctx, nu_tr: pd.DataFrame, nu_va: pd.DataFrame, nu_te: pd.DataFrame) -> pd.DataFrame:

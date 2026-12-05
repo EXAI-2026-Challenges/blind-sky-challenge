@@ -3,7 +3,9 @@
 Subcommands
   ft   : champion recipe from scratch (15-ep LP + 10-ep gentle LLRD Clean-CE FT, EMA, inductive BN refresh), GPU-aug.
          Optional --anchor-teacher: frozen-foundation feature anchoring during FT (training-only projector, 0 inference cost).
-  fdv  : Foundation-Distilled second View. Loads an `ft` run as the frozen base pass T (bit-identical champion), adds
+  dpa  : (final, teacher-free) Dual-Pass Adapter: frozen pretrained base = view "frz"; adapter "task" (own BN + head) = T.
+  ssv  : (final, teacher-free) VICReg second view "ssv" on a frozen `ft` run, no labels, no teacher.
+  fdv  : (BANNED in the final submission: needs a >5M teacher) Foundation-Distilled second View. Loads an `ft` run as the frozen base pass T (bit-identical champion), adds
          adapter branch "fdv" (LoRA all 1x1 + depthwise/stem deltas + own BN) trained with ZERO class labels to mimic a
          frozen Zoobot ConvNeXt teacher (relational CL2N Gram + projector cosine) on augmented + label-free-mixup train images.
 
@@ -39,9 +41,8 @@ from v5.common import (
     write_json,
 )
 from v5.extract import extract_multibranch
-from v5.gpu_data import GpuImageBank, epoch_batches, eval_prep, mixup_unlabeled, seq_batches, train_aug
+from v5.gpu_data import GpuImageBank, epoch_batches, eval_prep, mixup_unlabeled, paired_mix, seq_batches, train_aug
 from v5.ood_v5 import fit_v5, save_bank
-from v5.teachers import TEACHERS, load_teacher, teacher_embed
 
 CL = torch.channels_last
 
@@ -54,6 +55,7 @@ class TeacherSet:
     """One or more frozen teachers -> concatenated per-teacher-standardised embeddings (global + centre)."""
 
     def __init__(self, names: list[str], device: torch.device) -> None:
+        from v5.teachers import TEACHERS, load_teacher  # lazy: the teacher-free final path never imports teacher code
         self.names = names
         self.models = [load_teacher(n, device) for n in names]
         self.dim = sum(TEACHERS[n][3] for n in names)
@@ -64,6 +66,7 @@ class TeacherSet:
         out: dict[str, list[torch.Tensor]] = {"emb_final": [], "emb_ctr": []}
         for m in self.models:
             with torch.autocast(device_type=x01_224.device.type, dtype=torch.float16, enabled=x01_224.is_cuda):
+                from v5.teachers import teacher_embed
                 o = teacher_embed(m, x01_224)
             out["emb_final"].append(o["emb_final"].float())
             out["emb_ctr"].append(o["emb_ctr"].float())
@@ -134,9 +137,9 @@ def finalize_run(args: argparse.Namespace, net: MultiBranchZoobot, bank: GpuImag
     save_file(sd, str(run_w / "model.safetensors"), metadata=meta)
 
     t0 = time.perf_counter()
-    branches: list[str | None] = [None] + list(views)
-    tr = extract_multibranch(net, bank, B["tr_idx"], branches)
-    va = extract_multibranch(net, bank, B["va_idx"], branches)
+    assert list(views) == net.views, (views, net.views)
+    tr = extract_multibranch(net, bank, B["tr_idx"], net.roles)
+    va = extract_multibranch(net, bank, B["va_idx"], net.roles)
     y_tr, y_va = B["y"][B["tr_idx"]], B["y"][B["va_idx"]]
     va_acc = float(np.mean(va["T"]["logits"].argmax(-1) == y_va))
     va_f1 = float(f1_score(y_va, va["T"]["logits"].argmax(-1), average="macro"))
@@ -172,6 +175,24 @@ def _eval_closed(model: ZoobotMultiStageNet, bank: GpuImageBank, idx: np.ndarray
     return float(F.cross_entropy(lg, yt)), float(np.mean(pred == y)), float(f1_score(y, pred, average="macro"))
 
 
+def _linear_probe(model: ZoobotMultiStageNet, bank: GpuImageBank, tr_idx: np.ndarray, y_dev: torch.Tensor,
+                  rng: np.random.Generator, epochs: int, bs: int, crit: nn.Module, dev: torch.device, dt: torch.dtype) -> None:
+    """Stage A (shared by ft and dpa): head-only AdamW lr 3e-3 on the frozen backbone (BN eval), with augmentation."""
+    for p in model.backbone.parameters():
+        p.requires_grad_(False)
+    lp_opt = torch.optim.AdamW(model.head.parameters(), lr=3e-3, weight_decay=1e-2)
+    for _ in range(epochs):
+        model.eval()
+        for bi in epoch_batches(tr_idx, bs, rng):
+            x = train_aug(bank.batch01(bi)).contiguous(memory_format=CL)
+            with torch.no_grad(), torch.autocast(device_type=dev.type, dtype=dt, enabled=dev.type == "cuda"):
+                emb = model.backbone(x)
+            loss = crit(model.head(emb.float()), y_dev[torch.as_tensor(bi, device=dev)])
+            lp_opt.zero_grad(set_to_none=True)
+            loss.backward()
+            lp_opt.step()
+
+
 def run_ft(args: argparse.Namespace) -> None:
     dev = get_device()
     seed_everything(args.seed)
@@ -194,19 +215,7 @@ def run_ft(args: argparse.Namespace) -> None:
 
     # Stage A: linear probe on the frozen backbone (BN eval), with aug
     t0 = time.perf_counter()
-    for p in model.backbone.parameters():
-        p.requires_grad_(False)
-    lp_opt = torch.optim.AdamW(model.head.parameters(), lr=3e-3, weight_decay=1e-2)
-    for ep in range(args.lp_epochs):
-        model.eval()
-        for bi in epoch_batches(tr_idx, args.bs, rng):
-            x = train_aug(bank.batch01(bi)).contiguous(memory_format=CL)
-            with torch.no_grad(), torch.autocast(device_type=dev.type, dtype=dt, enabled=dev.type == "cuda"):
-                emb = model.backbone(x)
-            loss = crit(model.head(emb.float()), y_dev[torch.as_tensor(bi, device=dev)])
-            lp_opt.zero_grad(set_to_none=True)
-            loss.backward()
-            lp_opt.step()
+    _linear_probe(model, bank, tr_idx, y_dev, rng, args.lp_epochs, args.bs, crit, dev, dt)
     vl, va, vf = _eval_closed(model, bank, va_idx, y[va_idx], dt)
     print(f"[{args.run}] LP {args.lp_epochs} ep ({time.perf_counter()-t0:.0f}s) | val_loss={vl:.4f} acc={va:.4f} f1={vf:.4f}", flush=True)
 
@@ -275,7 +284,218 @@ def run_ft(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
-# fdv: foundation-distilled second view on top of an ft run
+# dpa: Dual-Pass Adapter (teacher-free). Frozen PRETRAINED base = view "frz"; adapter branch "task" = T (logits + S_v4)
+# ---------------------------------------------------------------------------
+
+def run_dpa(args: argparse.Namespace) -> None:
+    dev = get_device()
+    seed_everything(args.seed)
+    fast_train_mode(dev)
+    dt = amp_dtype(dev)
+    B = load_train_bundle(args.data_dir, args.cache_dir)
+    bank = GpuImageBank(B["images"], dev)
+    tr_idx, va_idx, y = B["tr_idx"], B["va_idx"], B["y"]
+    rng = np.random.default_rng(args.seed)
+    y_dev = torch.from_numpy(np.ascontiguousarray(y)).to(dev)
+    crit = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+
+    model = ZoobotMultiStageNet(num_classes=5, pretrained=True).to(dev).to(memory_format=CL)
+    t0 = time.perf_counter()
+    _linear_probe(model, bank, tr_idx, y_dev, rng, args.lp_epochs, args.bs, crit, dev, dt)
+    vl, va, vf = _eval_closed(model, bank, va_idx, y[va_idx], dt)
+    print(f"[{args.run}] LP {args.lp_epochs} ep ({time.perf_counter()-t0:.0f}s) | val_loss={vl:.4f} acc={va:.4f} f1={vf:.4f}", flush=True)
+
+    net = MultiBranchZoobot(model)  # freezes the pretrained base + its LP head (this is the "frz" view)
+    net.add_branch("task", rank=args.rank, alpha=2.0 * args.rank, dw_delta=args.dw_delta, stem_delta=args.dw_delta,
+                   own_bn=True, head=True)
+    with torch.no_grad():
+        net.branch_heads["task"].load_state_dict({k: v.detach().cpu() for k, v in net.head.state_dict().items()})
+    net.set_roles({"T": "task", "frz": None})
+    n_el = net.count_inference_elements()
+    assert n_el <= MAX_INFERENCE_PARAMS, f"{n_el:,} > 5M: lower --rank"
+    net = net.to(dev).to(memory_format=CL)
+    print(f"[{args.run}] frozen pretrained base + task(r={args.rank}, dw={args.dw_delta}, own BN, own head) -> "
+          f"{n_el:,}/{MAX_INFERENCE_PARAMS:,} elems", flush=True)
+
+    pg = net.branch_parameters("task")
+    opt = torch.optim.AdamW([
+        {"params": pg["lora"], "lr": args.lr_lora, "weight_decay": 1e-4},
+        {"params": pg["dense"], "lr": args.lr_dense, "weight_decay": 1e-4},
+        {"params": pg["bn"], "lr": args.lr_dense, "weight_decay": 0.0},
+        {"params": pg["head"], "lr": args.lr_lora, "weight_decay": 1e-2},
+    ])
+    base_lrs = [g["lr"] for g in opt.param_groups]
+    train_params = pg["lora"] + pg["dense"] + pg["bn"] + pg["head"]
+    bn_bufs = [b for m in net.branch_bn_modules("task") for b in (m.running_mean, m.running_var)]
+    ema = TensorEMA(train_params + bn_bufs, decay=args.ema)
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and dt == torch.float16))
+    spe = len(tr_idx) // args.bs
+    total, warm, step = spe * args.epochs, spe * args.warmup_epochs, 0
+
+    @torch.no_grad()
+    def _val() -> tuple[float, float, float]:
+        net.eval()
+        lgs = []
+        for bi in seq_batches(va_idx, 128):
+            x = eval_prep(bank.batch01(bi)).contiguous(memory_format=CL)
+            with torch.autocast(device_type=dev.type, dtype=dt, enabled=dev.type == "cuda"):
+                lgs.append(net.forward_multilayer(x, branch="task")["logits"].float())
+        lg = torch.cat(lgs).cpu()
+        pred = lg.argmax(-1).numpy()
+        yv = y[va_idx]
+        return float(F.cross_entropy(lg, torch.as_tensor(yv))), float(np.mean(pred == yv)), float(f1_score(yv, pred, average="macro"))
+
+    best = (-1.0, float("inf"))
+    best_state, hist = None, []
+    for ep in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        net.train()
+        run_ce = 0.0
+        for bi in epoch_batches(tr_idx, args.bs, rng):
+            x = train_aug(bank.batch01(bi)).contiguous(memory_format=CL)
+            with torch.autocast(device_type=dev.type, dtype=dt, enabled=dev.type == "cuda"):
+                logits = net.forward_multilayer(x, branch="task")["logits"]
+            loss = crit(logits.float(), y_dev[torch.as_tensor(bi, device=dev)])
+            run_ce += float(loss.detach())
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(train_params, 1.0)
+            scaler.step(opt)
+            scaler.update()
+            m = cosine_mult(step, total, warm)
+            for g, b0 in zip(opt.param_groups, base_lrs):
+                g["lr"] = b0 * m
+            step += 1
+            ema.update()
+        ema.swap()
+        vl, va, vf = _val()
+        ema.swap()
+        hist.append({"ep": ep, "ce": run_ce / spe, "val_loss": vl, "val_acc": va, "val_f1": vf})
+        print(f"[{args.run}] DPA ep {ep:02d}/{args.epochs} ({time.perf_counter()-t0:.0f}s) | ce={run_ce/spe:.4f} "
+              f"| EMA val_loss={vl:.4f} acc={va:.4f} f1={vf:.4f}", flush=True)
+        if vf > best[0] or (vf == best[0] and vl < best[1]):
+            best = (vf, vl)
+            best_state = [s_.clone() for s_ in ema.shadow]
+    assert best_state is not None
+    with torch.no_grad():
+        for t, s_ in zip(ema.src, best_state):
+            t.copy_(s_)
+    net.eval()
+    inductive_bn_refresh(lambda x: net.forward_multilayer(x, branch="task"), net.branch_bn_modules("task"), bank, tr_idx)
+    net.eval()
+    finalize_run(args, net, bank, B, views=["frz"], active_fusion="S_frz_core",
+                 summary={"mode": "dpa", "args": vars(args) | {"data_dir": str(args.data_dir)}, "best_val_f1": best[0],
+                          "history": hist})
+
+
+# ---------------------------------------------------------------------------
+# ssv: label-free, teacher-free second view (VICReg on two augmented views) on top of a frozen `ft` run
+# ---------------------------------------------------------------------------
+
+def vicreg_loss(za: torch.Tensor, zb: torch.Tensor, w_sim: float, w_var: float, w_cov: float) -> tuple[torch.Tensor, dict[str, float]]:
+    za, zb = za.float(), zb.float()
+    n, d = za.shape
+    sim = F.mse_loss(za, zb)
+
+    def _var(z: torch.Tensor) -> torch.Tensor:
+        return F.relu(1.0 - torch.sqrt(z.var(dim=0) + 1e-4)).mean()
+
+    def _cov(z: torch.Tensor) -> torch.Tensor:
+        z = z - z.mean(dim=0)
+        c = (z.T @ z) / (n - 1)
+        off = c - torch.diag(torch.diag(c))
+        return off.pow(2).sum() / d
+
+    var = 0.5 * (_var(za) + _var(zb))
+    cov = _cov(za) + _cov(zb)
+    loss = w_sim * sim + w_var * var + w_cov * cov
+    return loss, {"sim": float(sim.detach()), "var": float(var.detach()), "cov": float(cov.detach())}
+
+
+def run_ssv(args: argparse.Namespace) -> None:
+    dev = get_device()
+    seed_everything(args.seed)
+    fast_train_mode(dev)
+    dt = amp_dtype(dev)
+    B = load_train_bundle(args.data_dir, args.cache_dir)
+    bank = GpuImageBank(B["images"], dev)
+    tr_idx, va_idx = B["tr_idx"], B["va_idx"]
+    rng = np.random.default_rng(args.seed)
+
+    src = args.weights_dir / args.from_run / "model.safetensors"
+    from safetensors import safe_open
+    with safe_open(str(src), framework="pt") as f:
+        meta = dict(f.metadata())
+    net = MultiBranchZoobot.from_export(load_file(str(src)), meta)
+    assert not net.branch_specs, "--from-run must be a plain `ft` run"
+    net.add_branch("ssv", rank=args.rank, alpha=2.0 * args.rank, dw_delta=args.dw_delta, stem_delta=args.dw_delta,
+                   own_bn=True, head=False)
+    n_el = net.count_inference_elements()
+    assert n_el <= MAX_INFERENCE_PARAMS, f"{n_el:,} > 5M: lower --rank"
+    net = net.to(dev).to(memory_format=CL)
+    print(f"[{args.run}] base={args.from_run} + ssv(r={args.rank}, dw={args.dw_delta}) -> {n_el:,}/{MAX_INFERENCE_PARAMS:,} elems", flush=True)
+
+    # training-only projector (discarded: not part of `net`, never exported)
+    proj = nn.Sequential(nn.Linear(2 * net.num_features, 1024), nn.BatchNorm1d(1024), nn.ReLU(inplace=True),
+                         nn.Linear(1024, 512)).to(dev)
+    pg = net.branch_parameters("ssv")
+    opt = torch.optim.AdamW([
+        {"params": pg["lora"], "lr": args.lr_lora, "weight_decay": 1e-4},
+        {"params": pg["dense"], "lr": args.lr_dense, "weight_decay": 1e-4},
+        {"params": pg["bn"], "lr": args.lr_dense, "weight_decay": 0.0},
+        {"params": list(proj.parameters()), "lr": args.lr_lora, "weight_decay": 1e-4},
+    ])
+    base_lrs = [g["lr"] for g in opt.param_groups]
+    train_params = pg["lora"] + pg["dense"] + pg["bn"]
+    bn_bufs = [b for m in net.branch_bn_modules("ssv") for b in (m.running_mean, m.running_var)]
+    ema = TensorEMA(train_params + bn_bufs, decay=args.ema)
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and dt == torch.float16))
+    spe = len(tr_idx) // args.bs
+    total, warm, step = spe * args.epochs, spe, 0
+
+    def _embed(x: torch.Tensor) -> torch.Tensor:
+        o = net.forward_multilayer(x.contiguous(memory_format=CL), branch="ssv")
+        return proj(torch.cat([o["emb_final"], o["emb_ctr"]], dim=1))
+
+    hist = []
+    for ep in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        net.train()
+        proj.train()
+        run = {"sim": 0.0, "var": 0.0, "cov": 0.0}
+        for bi in epoch_batches(tr_idx, args.bs, rng):
+            x01 = bank.batch01(bi)
+            xa, xb = paired_mix(train_aug(x01), train_aug(x01), p=args.mix_p, alpha=args.mix_alpha)
+            with torch.autocast(device_type=dev.type, dtype=dt, enabled=dev.type == "cuda"):
+                za, zb = _embed(xa), _embed(xb)
+            loss, parts = vicreg_loss(za, zb, args.w_sim, args.w_var, args.w_cov)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(train_params, 1.0)
+            scaler.step(opt)
+            scaler.update()
+            m = cosine_mult(step, total, warm)
+            for g, b0 in zip(opt.param_groups, base_lrs):
+                g["lr"] = b0 * m
+            step += 1
+            ema.update()
+            for k in run:
+                run[k] += parts[k]
+        hist.append({"ep": ep, **{k: v / spe for k, v in run.items()}})
+        print(f"[{args.run}] SSV ep {ep:02d}/{args.epochs} ({time.perf_counter()-t0:.0f}s) | " +
+              " ".join(f"{k}={v/spe:.4f}" for k, v in run.items()), flush=True)
+    ema.swap()  # use the final EMA weights (no val-based selection: the objective has no clean held-out proxy)
+    net.eval()
+    inductive_bn_refresh(lambda x: net.forward_multilayer(x, branch="ssv"), net.branch_bn_modules("ssv"), bank, tr_idx)
+    net.eval()
+    finalize_run(args, net, bank, B, views=["ssv"], active_fusion="S_ssv_core",
+                 summary={"mode": "ssv", "args": vars(args) | {"data_dir": str(args.data_dir)}, "history": hist})
+
+
+# ---------------------------------------------------------------------------
+# fdv (teacher-based, BANNED in the final submission; kept for the v5 record)
 # ---------------------------------------------------------------------------
 
 def run_fdv(args: argparse.Namespace) -> None:
@@ -391,7 +611,7 @@ def run_fdv(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("ft", "fdv"):
+    for name in ("ft", "fdv", "dpa", "ssv"):
         s = sub.add_parser(name)
         s.add_argument("--run", required=True)
         s.add_argument("--seed", type=int, default=42)
@@ -413,6 +633,31 @@ def parse_args() -> argparse.Namespace:
             s.add_argument("--label-smoothing", type=float, default=0.05)
             s.add_argument("--anchor-teacher", default="none", help="none | nano | base | nano,base")
             s.add_argument("--anchor-w", type=float, default=0.0)
+        elif name == "dpa":
+            s.add_argument("--lp-epochs", type=int, default=15)
+            s.add_argument("--epochs", type=int, default=12)
+            s.add_argument("--warmup-epochs", type=int, default=1)
+            s.add_argument("--bs", type=int, default=64)
+            s.add_argument("--rank", type=int, default=12)
+            s.add_argument("--dw-delta", action=argparse.BooleanOptionalAction, default=True)
+            s.add_argument("--lr-lora", type=float, default=1e-3)
+            s.add_argument("--lr-dense", type=float, default=2e-4)
+            s.add_argument("--ema", type=float, default=0.996)
+            s.add_argument("--label-smoothing", type=float, default=0.05)
+        elif name == "ssv":
+            s.add_argument("--from-run", required=True)
+            s.add_argument("--rank", type=int, default=12)
+            s.add_argument("--dw-delta", action=argparse.BooleanOptionalAction, default=True)
+            s.add_argument("--epochs", type=int, default=12)
+            s.add_argument("--bs", type=int, default=96)
+            s.add_argument("--lr-lora", type=float, default=1e-3)
+            s.add_argument("--lr-dense", type=float, default=2e-4)
+            s.add_argument("--ema", type=float, default=0.995)
+            s.add_argument("--mix-p", type=float, default=0.5)
+            s.add_argument("--mix-alpha", type=float, default=1.0)
+            s.add_argument("--w-sim", type=float, default=25.0)
+            s.add_argument("--w-var", type=float, default=25.0)
+            s.add_argument("--w-cov", type=float, default=1.0)
         else:
             s.add_argument("--from-run", required=True)
             s.add_argument("--teacher", default="nano", help="nano | base | nano,base")
@@ -433,7 +678,7 @@ def main() -> None:
     args = parse_args()
     t0 = time.perf_counter()
     print(f"[train_v5] {args.cmd} run={args.run} device={get_device()} (STRICTLY TEST-FREE)", flush=True)
-    (run_ft if args.cmd == "ft" else run_fdv)(args)
+    {"ft": run_ft, "fdv": run_fdv, "dpa": run_dpa, "ssv": run_ssv}[args.cmd](args)
     print(f"[train_v5] {args.run} done in {(time.perf_counter()-t0)/60:.1f} min", flush=True)
 
 

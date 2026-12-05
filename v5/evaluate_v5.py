@@ -18,17 +18,18 @@ import torch
 
 from config import DEFAULT_CACHE_DIR, DEFAULT_DATA_DIR, DEFAULT_OUTPUTS_DIR, DEFAULT_WEIGHTS_DIR, KNOWN_CLASSES
 from ood_scoring import simulate_per_class_uk, smoothed_val_quantile
-from v5.common import get_device, load_feats, load_test_bundle, load_train_bundle, write_json
+from v5.common import get_device, load_feats, load_test_bundle, load_train_bundle, save_feats, write_json
 from v5.extract import extract_teacher
 from v5.gpu_data import GpuImageBank
 from v5.ood_v5 import fit_v5
 from v5.predict_v5 import load_run, predict_arrays, tau_for, to_labels
-from v5.teachers import download_teacher, load_teacher
 
 QS = (0.89, 0.90, 0.91, 0.92, 0.93, 0.94, 0.95)
+PIS = (0.288, 0.297, 0.302)  # plausible test unknown prevalences (0.297 pinned by LB anchor, 0.302 by the simulator)
 
 
 def oracle_feats(name: str, data_dir: Path, cache_dir: Path, dev: torch.device, n_views: int) -> dict[str, dict[str, np.ndarray]]:
+    from v5.teachers import download_teacher, load_teacher  # oracle diagnosis only (non-compliant); lazy import
     p = cache_dir / "teacher_feats" / f"{name}_v{n_views}.npz"
     if p.is_file():
         with np.load(p) as d:
@@ -55,11 +56,15 @@ def sim_table(va_y, va_pred, te_pred, va_blocks, te_blocks, names) -> dict[str, 
         row = {}
         for q in QS:
             s = simulate_per_class_uk(va_y, va_pred, va_blocks[n], te_pred, te_blocks[n], q, 0.302)
-            row[f"q{int(round(q*100))}"] = {"sim302": s["score"], "U": s["U"], "K": s["K"], "unk": s["test_unk_rate"],
-                                            "val_fpr_pct": s["val_fpr_pct"]}
+            grid = float(np.mean([s["score"] if pi == 0.302 else
+                                  simulate_per_class_uk(va_y, va_pred, va_blocks[n], te_pred, te_blocks[n], q, pi)["score"]
+                                  for pi in PIS]))
+            row[f"q{int(round(q*100))}"] = {"sim302": s["score"], "grid": grid, "U": s["U"], "K": s["K"],
+                                            "unk": s["test_unk_rate"], "val_fpr_pct": s["val_fpr_pct"]}
         best_q = max(row, key=lambda k: row[k]["sim302"])
         res[n] = {"by_q": row, "best_q": best_q, "best": row[best_q]["sim302"],
-                  "mean_q90_94": float(np.mean([row[f"q{q}"]["sim302"] for q in (90, 91, 92, 93, 94)]))}
+                  "mean_q90_94": float(np.mean([row[f"q{q}"]["sim302"] for q in (90, 91, 92, 93, 94)])),
+                  "mean_q90_94_grid": float(np.mean([row[f"q{q}"]["grid"] for q in (90, 91, 92, 93, 94)]))}
     return res
 
 
@@ -116,6 +121,7 @@ def main() -> None:
 
     T = load_test_bundle(a.data_dir, a.cache_dir)
     te, te_blocks, te_pred = predict_arrays(net, scorer, meta, T["images"], T["astro"], dev)
+    save_feats(a.outputs_dir / a.run / "feats_test.npz", {f"te_{v}": d for v, d in te.items()})  # lets select_final run CPU-only
     va_blocks = scorer.blocks(va, ex["va_astro"])
     print(f"[eval_v5] {a.run}: {total:,} elems | views={views} | test extraction+scoring {time.perf_counter()-t0:.0f}s", flush=True)
 
@@ -142,7 +148,7 @@ def main() -> None:
         print_table("ORACLE second views (NON-COMPLIANT diagnosis)", oracle_tab)
 
     compliant_fusions = [n for n in tab if n.startswith("S_")]
-    best_f = max(compliant_fusions, key=lambda n: tab[n]["mean_q90_94"])
+    best_f = max(compliant_fusions, key=lambda n: tab[n]["mean_q90_94_grid"])
     print(f"\n[eval_v5] best compliant fusion by mean Sim302 over q90..94: {best_f} "
           f"(mean={tab[best_f]['mean_q90_94']:.4f}, peak={tab[best_f]['best']:.4f}@{tab[best_f]['best_q']}) "
           f"| S_v4 mean={tab['S_v4']['mean_q90_94']:.4f}")
@@ -166,7 +172,8 @@ def main() -> None:
     write_json(a.outputs_dir / a.run / res_name, {
         "run": a.run, "elements": total, "views": views, "active_fusion": meta["active_fusion"],
         "val_acc_8xd4": float(np.mean(va_pred == y_va)), "best_fusion": best_f,
-        "best_fusion_mean_q90_94": tab[best_f]["mean_q90_94"], "best_fusion_peak": tab[best_f]["best"],
+        "best_fusion_mean_q90_94": tab[best_f]["mean_q90_94"], "best_fusion_grid": tab[best_f]["mean_q90_94_grid"],
+        "val_acc_T_8xd4": float(np.mean(va_pred == y_va)), "best_fusion_peak": tab[best_f]["best"],
         "best_fusion_peak_q": tab[best_f]["best_q"], "S_v4_mean_q90_94": tab["S_v4"]["mean_q90_94"],
         "S_v4_peak": tab["S_v4"]["best"], "test_closed_pred_counts": cls_counts,
         "compliant": tab, "oracle": oracle_tab, "invariance": inv,

@@ -8,14 +8,9 @@ import torch.nn as nn
 
 from v5.branch_net import MultiBranchZoobot
 from v5.gpu_data import GpuImageBank, d4_views, eval_prep, seq_batches
-from v5.teachers import teacher_embed
 
 FEAT_KEYS: tuple[str, ...] = ("emb_final", "emb_ctr", "hd_r1_std", "hd_a180_ch", "b5_r1", "b5_r1_std", "b5_r2_std")
 T_VIEW = "T"  # the base (champion FT) pass
-
-
-def view_key(branch: str | None) -> str:
-    return T_VIEW if branch is None else branch
 
 
 class deterministic_fp32:
@@ -45,19 +40,19 @@ def extract_multibranch(
     net: MultiBranchZoobot,
     bank: GpuImageBank,
     idx: np.ndarray,
-    branches: list[str | None],
+    roles: dict[str, str | None],
     batch_size: int = 64,
     use_d4: bool = True,
 ) -> dict[str, dict[str, np.ndarray]]:
-    """Returns {view_key: {feat: (N, D) float32}}; logits only for views that have a head."""
+    """roles: {view_key: branch or None}. Returns {view_key: {feat: (N, D) float32}}; logits only for passes with a head."""
     net.eval()
     dev = bank.device
-    acc: dict[str, dict[str, list[np.ndarray]]] = {view_key(b): {} for b in branches}
+    acc: dict[str, dict[str, list[np.ndarray]]] = {vk: {} for vk in roles}
     with deterministic_fp32(dev):
         for bi in seq_batches(idx, batch_size):
             x = eval_prep(bank.batch01(bi))
             views = d4_views(x) if use_d4 else [x]
-            for b in branches:
+            for vk, b in roles.items():
                 sums: dict[str, torch.Tensor] | None = None
                 for v in views:
                     o = net.forward_multilayer(v, branch=b)
@@ -67,7 +62,7 @@ def extract_multibranch(
                         for k, t in o.items():
                             sums[k] += t.float()
                 assert sums is not None
-                dst = acc[view_key(b)]
+                dst = acc[vk]
                 for k, t in sums.items():
                     dst.setdefault(k, []).append((t / float(len(views))).cpu().numpy())
     return {vk: {k: np.concatenate(v, 0).astype(np.float32) for k, v in d.items()} for vk, d in acc.items()}
@@ -78,6 +73,7 @@ def extract_teacher(
     teacher: nn.Module, bank: GpuImageBank, idx: np.ndarray, batch_size: int = 64, n_views: int = 8
 ) -> dict[str, np.ndarray]:
     """Oracle diagnostic only (non-compliant >5M): fp16 autocast, mean over the first n_views D4 views."""
+    from v5.teachers import teacher_embed  # lazy: the teacher-free final path never imports teacher code
     dev = bank.device
     acc: dict[str, list[np.ndarray]] = {"emb_final": [], "emb_ctr": []}
     for bi in seq_batches(idx, batch_size):

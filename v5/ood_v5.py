@@ -152,7 +152,10 @@ def fit_v5(tr: dict, va: dict, tr_astro: np.ndarray, va_astro: np.ndarray, y_tr:
 
 def save_bank(path: Path, scorer: V5Scorer, tr: dict, tr_astro: np.ndarray, y_tr: np.ndarray, va_blocks: dict[str, np.ndarray],
               va_logits: np.ndarray, y_va: np.ndarray, model_filename: str, run_name: str, active_fusion: str,
-              cfg: OODConfig = OODConfig()) -> dict[str, float]:
+              cfg: OODConfig = OODConfig(), q: float | None = None, extra: dict[str, np.ndarray] | None = None,
+              extra_meta: dict[str, str] | None = None) -> dict[str, float]:
+    """extra: optional cue tensors (stored under `cue__*`); extra_meta: optional string metadata (e.g. {"post": json})."""
+    q = float(cfg.default_id_quantile if q is None else q)
     t: dict[str, np.ndarray] = {f"train__T__{k}": tr["T"][k].astype(np.float32) for k in T_KEYS}
     for v in scorer.views:
         for k in ("emb_final", "emb_ctr"):
@@ -163,15 +166,17 @@ def save_bank(path: Path, scorer: V5Scorer, tr: dict, tr_astro: np.ndarray, y_tr
         t[f"astro_scaler__{k}"] = v
     for k, c in scorer.calibrators.items():
         t[f"cal__{k}__gx"], t[f"cal__{k}__gz"], t[f"cal__{k}__meta"] = c.grid_x, c.grid_z, c.to_meta_vec()
-    taus = {f: smoothed_val_quantile(s, cfg.default_id_quantile) for f, s in va_blocks.items() if f.startswith("S_")}
+    taus = {f: smoothed_val_quantile(s, q) for f, s in va_blocks.items() if f.startswith("S_")}
     for f, sc in va_blocks.items():
         if f.startswith("S_"):
             t[f"va_fusion__{f}"] = np.asarray(sc, np.float64)  # lets predict recompute tau(q) for any q
     t["temperature"] = np.array([fit_temperature(va_logits, y_va)], np.float32)
+    for k, v in (extra or {}).items():
+        t[f"cue__{k}"] = np.asarray(v)
     path.parent.mkdir(parents=True, exist_ok=True)
     save_np(t, str(path), metadata={
         "mode": "v5", "run_name": run_name, "model_filename": model_filename, "views": json.dumps(scorer.views),
-        "active_fusion": active_fusion, "taus": json.dumps(taus), "default_q": str(cfg.default_id_quantile),
+        "active_fusion": active_fusion, "taus": json.dumps(taus), "default_q": str(q), **(extra_meta or {}),
     })
     return taus
 
@@ -190,5 +195,11 @@ def load_bank(path: Path, cfg: OODConfig = OODConfig()) -> tuple[V5Scorer, dict[
     sc.calibrators = {n: RankProbitCalibrator.from_tensors(raw[f"cal__{n}__gx"], raw[f"cal__{n}__gz"], raw[f"cal__{n}__meta"]) for n in names}
     meta["taus"] = json.loads(meta["taus"])
     meta["views"] = views
+    meta["post"] = json.loads(meta["post"]) if meta.get("post") else None
+    meta["cue_tensors"] = {k[len("cue__"):]: v for k, v in raw.items() if k.startswith("cue__")}
+    meta["phys_cal"] = None
+    ct = meta["cue_tensors"]
+    if "physcal__gx" in ct:
+        meta["phys_cal"] = RankProbitCalibrator.from_tensors(ct["physcal__gx"], ct["physcal__gz"], ct["physcal__meta"])
     meta["va_fusions"] = {k[len("va_fusion__"):]: v for k, v in raw.items() if k.startswith("va_fusion__")}
     return sc, meta

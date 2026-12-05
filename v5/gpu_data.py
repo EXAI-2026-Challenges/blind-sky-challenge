@@ -88,6 +88,21 @@ def mixup_unlabeled(x: torch.Tensor, p: float, alpha: float = 1.0) -> torch.Tens
     return torch.where(sel.view(b, 1, 1, 1), mixed, x)
 
 
+def paired_mix(x1: torch.Tensor, x2: torch.Tensor, p: float, alpha: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Label-free mixup applied IDENTICALLY (same partner + lambda) to two augmented views of one batch,
+    so the pair stays a valid positive pair for a self-supervised objective."""
+    if p <= 0.0:
+        return x1, x2
+    b = x1.shape[0]
+    sel = (torch.rand(b, device=x1.device) < p).view(b, 1, 1, 1)
+    lam = torch.distributions.Beta(alpha, alpha).sample((b,)).to(x1.device)
+    lam = torch.maximum(lam, 1.0 - lam).view(b, 1, 1, 1)
+    perm = torch.randperm(b, device=x1.device)
+    m1 = torch.where(sel, lam * x1 + (1.0 - lam) * x1[perm], x1)
+    m2 = torch.where(sel, lam * x2 + (1.0 - lam) * x2[perm], x2)
+    return m1, m2
+
+
 def d4_views(x: torch.Tensor) -> list[torch.Tensor]:
     views: list[torch.Tensor] = []
     for k in range(4):

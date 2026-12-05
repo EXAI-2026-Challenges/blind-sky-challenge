@@ -41,12 +41,40 @@ def _fdv(run: str, base: str, *extra: str, est: float = 30.0) -> Job:
                      ["-m", "v5.evaluate_v5", "--run", run, "--export-csvs", "--invariance"]], deps=[base], est_min=est)
 
 
+def _ev(run: str) -> list[str]:
+    return ["-m", "v5.evaluate_v5", "--run", run]
+
+
+def _ssv(run: str, base: str, *extra: str, est: float = 15.0) -> Job:
+    return Job(run, [["-m", "v5.train_v5", "ssv", "--run", run, "--from-run", base, *extra], _ev(run)], deps=[base], est_min=est)
+
+
+def _dpa(run: str, *extra: str, est: float = 20.0) -> Job:
+    return Job(run, [["-m", "v5.train_v5", "dpa", "--run", run, *extra], _ev(run)], est_min=est)
+
+
+def _ft_plain(run: str, *extra: str, est: float = 15.0) -> Job:
+    return Job(run, [["-m", "v5.train_v5", "ft", "--run", run, *extra], _ev(run)], est_min=est)
+
+
 def _oracle_only(base: str, teachers: str, tag: str, views: int = 8, est: float = 25.0) -> Job:
     return Job(f"{base}__{tag}", [["-m", "v5.evaluate_v5", "--run", base, "--oracle", teachers, "--oracle-views", str(views),
                                    "--tag", tag]], deps=[base], est_min=est)
 
 
 SUITES: dict[str, list[Job]] = {
+    # ---- FINAL (teacher-free: no distillation, no parent model). Gated against ft_s42 S_v4 by v5.select_final ----
+    # GPU-a: ft_s42 (floor) -> ssv_r12 (VICReg second view on it);  GPU-b: dpa_r12 (frozen-pretrained + adapter dual pass)
+    "final_smoke": [
+        _ft_plain("ft_s42", "--lp-epochs", "1", "--ft-epochs", "1", est=6),
+        _ssv("ssv_r12", "ft_s42", "--epochs", "1", est=5),
+        _dpa("dpa_r12", "--lp-epochs", "1", "--epochs", "1", est=6),
+    ],
+    "final": [
+        _ft_plain("ft_s42", est=15),
+        _ssv("ssv_r12", "ft_s42", est=15),
+        _dpa("dpa_r12", est=20),
+    ],
     # ~10 min end-to-end pipeline check (tiny epochs) - run this first on a fresh Kaggle session.
     "smoke": [
         _ft("smoke_ft", "--lp-epochs", "1", "--ft-epochs", "1", oracle="nano", inv=True, est=8),

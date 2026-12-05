@@ -18,6 +18,7 @@ import torch
 from config import DEFAULT_CACHE_DIR, DEFAULT_DATA_DIR, DEFAULT_WEIGHTS_DIR, KNOWN_CLASSES, MAX_INFERENCE_PARAMS, UNKNOWN_LABEL
 from ood_scoring import smoothed_val_quantile
 from v5.branch_net import MultiBranchZoobot
+from v5 import cues
 from v5.common import get_device, load_test_bundle
 from v5.extract import extract_multibranch
 from v5.gpu_data import GpuImageBank
@@ -51,11 +52,23 @@ def tau_for(meta: dict, fusion: str, q: float | None) -> float:
 def predict_arrays(net: MultiBranchZoobot, scorer: V5Scorer, meta: dict, images_u8: np.ndarray, astro: np.ndarray,
                    device: torch.device, batch_size: int = 64) -> tuple[dict, dict[str, np.ndarray], np.ndarray]:
     bank = GpuImageBank(images_u8, device)
-    feats = extract_multibranch(net, bank, np.arange(len(images_u8)), [None] + list(meta["views"]), batch_size=batch_size)
+    feats = extract_multibranch(net, bank, np.arange(len(images_u8)), net.roles, batch_size=batch_size)
     del bank
     blocks = scorer.blocks(feats, astro)
     preds = feats["T"]["logits"].argmax(-1).astype(np.int64)
+    blocks.update(apply_post(scorer, meta, blocks, preds, astro, images_u8))
     return feats, blocks, preds
+
+
+def apply_post(scorer: V5Scorer, meta: dict, blocks: dict[str, np.ndarray], preds: np.ndarray, astro: np.ndarray,
+               images_u8: np.ndarray) -> dict[str, np.ndarray]:
+    """Adds `S_final` (cue-stacked score) when the bank carries a post spec. Strictly per-sample."""
+    post = meta.get("post")
+    if not post:
+        return {}
+    nu = cues.nuisance_array(images_u8) if float(post.get("nuis_lam", 0.0)) > 0.0 else None
+    return {"S_final": cues.compose(post, meta["cue_tensors"], blocks, preds, scorer.astro_scaler.transform(astro), nu,
+                                    meta["phys_cal"])}
 
 
 def to_labels(preds: np.ndarray, scores: np.ndarray, tau: float) -> list[str]:
