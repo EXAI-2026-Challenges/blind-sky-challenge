@@ -324,15 +324,26 @@ def make_bundle(spec_path: Path, weights_dir: Path, out_zip: Path, repo: Path = 
                 n_el += sum(int(np.prod(f.get_slice(k).get_shape())) for k in f.keys())
     assert n_el <= MAX_INFERENCE_PARAMS, n_el
     hdr = ('#!/usr/bin/env bash\nset -euo pipefail\nexport HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 NO_ALBUMENTATIONS_UPDATE=1\n'
-           'PYTHON="${PYTHON:-.venv/bin/python}"; [ -x "$PYTHON" ] || PYTHON=python3\n')
-    body = 'DATA_DIR="${1:-data}"; WEIGHTS_DIR="${2:-weights}"\n'
+           'PYTHON="${PYTHON:-.venv/bin/python}"; [ -x "$PYTHON" ] || PYTHON=python3\n'
+           'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n')
+    body = ('# Competition interface: DATA_DIR (train.csv + train/), OUT_DIR, SEED (env vars; positional fallback).\n'
+            'DATA_DIR="${DATA_DIR:-${1:-data}}"; OUT_DIR="${OUT_DIR:-${2:-weights}}"; SEED="${SEED:-${3:-42}}"\n'
+            'DATA_DIR="$(realpath -m "$DATA_DIR")"; OUT_DIR="$(realpath -m "$OUT_DIR")"; cd "$HERE"\n'
+            'WORK="$(mktemp -d)"; trap \'rm -rf "$WORK"\' EXIT   # fresh caches + intermediate runs never reach OUT_DIR\n'
+            'A="--data-dir $DATA_DIR --cache-dir $WORK/cache --weights-dir $WORK/w --outputs-dir $WORK/o"\n')
     for cmd in spec["train_cmds"]:
-        body += '"$PYTHON" ' + " ".join(cmd) + ' --data-dir "$DATA_DIR" --weights-dir "$WEIGHTS_DIR"\n'
-    body += '"$PYTHON" -m v5.select_final --build --spec final_spec.json --data-dir "$DATA_DIR" --weights-dir "$WEIGHTS_DIR"\n'
+        body += '"$PYTHON" ' + " ".join(cmd) + ' --seed "$SEED" $A\n'
+    body += ('"$PYTHON" -m v5.select_final --build --spec final_spec.json $A\n'
+             'mkdir -p "$OUT_DIR"\n'
+             'cp "$WORK/w/final/model.safetensors" "$WORK/w/final/train_bank.safetensors" "$OUT_DIR/"   # only the shipped run\n')
     train_sh = hdr + "# Strictly test-free, offline, teacher-free (no distillation / parent model).\n" + body
-    predict_sh = hdr + ('# Strictly per-sample deterministic fp32 8xD4 inference (<= 5,000,000 elements asserted on load).\n'
-                        'DATA_DIR="${1:-data}"; OUT_CSV="${2:-submissions/submission.csv}"; WEIGHTS_DIR="${3:-weights}"\n'
-                        '"$PYTHON" -m v5.predict_v5 --run final --fusion S_final --data-dir "$DATA_DIR" '
+    predict_sh = hdr + ('# Competition interface: DATA_DIR (test/), TEST_CSV (ids, any order or subset), WEIGHTS_DIR, OUT_CSV.\n'
+                        '# Strictly per-sample deterministic fp32 8xD4 inference (<= 5,000,000 elements asserted on load).\n'
+                        'DATA_DIR="${DATA_DIR:-${1:-data}}"; TEST_CSV="${TEST_CSV:-${2:-data/test.csv}}"\n'
+                        'WEIGHTS_DIR="${WEIGHTS_DIR:-${3:-weights}}"; OUT_CSV="${OUT_CSV:-${4:-submission.csv}}"\n'
+                        'DATA_DIR="$(realpath -m "$DATA_DIR")"; TEST_CSV="$(realpath -m "$TEST_CSV")"; '
+                        'WEIGHTS_DIR="$(realpath -m "$WEIGHTS_DIR")"; OUT_CSV="$(realpath -m "$OUT_CSV")"; cd "$HERE"\n'
+                        '"$PYTHON" -m v5.predict_v5 --run . --data-dir "$DATA_DIR" --test-csv "$TEST_CSV" '
                         '--weights-dir "$WEIGHTS_DIR" --out "$OUT_CSV"\n')
     files: list[tuple[Path, str]] = []
     for n in ("config.py", "data.py", "models.py", "ood_scoring.py", "astro_features.py", "requirements.txt",
@@ -345,8 +356,8 @@ def make_bundle(spec_path: Path, weights_dir: Path, out_zip: Path, repo: Path = 
     for n in ("zoobot_efficientnet_b0.safetensors", "config.json", "SOURCE.txt"):
         if (repo / "base" / n).is_file():
             files.append((repo / "base" / n, f"base/{n}"))
-    for f in (weights_dir / FINAL_RUN).glob("*"):
-        files.append((f, f"weights/{FINAL_RUN}/{f.name}"))
+    for f in (weights_dir / FINAL_RUN).glob("*.safetensors"):   # flat weights/: model + bank, .safetensors only
+        files.append((f, f"weights/{f.name}"))
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
         for src, arc in files:
             z.write(src, arc)

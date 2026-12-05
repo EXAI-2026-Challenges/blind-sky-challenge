@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import tempfile
 import time
 
 import numpy as np
@@ -19,7 +20,7 @@ from config import DEFAULT_CACHE_DIR, DEFAULT_DATA_DIR, DEFAULT_WEIGHTS_DIR, KNO
 from ood_scoring import smoothed_val_quantile
 from v5.branch_net import MultiBranchZoobot
 from v5 import cues
-from v5.common import get_device, load_test_bundle
+from v5.common import _astro_cached, get_device, load_test_bundle
 from v5.extract import extract_multibranch
 from v5.gpu_data import GpuImageBank
 from v5.ood_v5 import V5Scorer, load_bank
@@ -71,6 +72,18 @@ def apply_post(scorer: V5Scorer, meta: dict, blocks: dict[str, np.ndarray], pred
                                     meta["phys_cal"])}
 
 
+def load_test_from_csv(data_dir: Path, test_csv: Path) -> dict:
+    """Competition interface: ids come from TEST_CSV (any order / subset), images from DATA_DIR/test/.
+    Always decodes into a FRESH temp cache (cached astro features are only shape-checked, so a reused cache could be stale)."""
+    from data import load_or_build_image_cache
+    df = pd.read_csv(test_csv)
+    df = pd.DataFrame({"id": df["id" if "id" in df.columns else df.columns[0]].astype(str)}).reset_index(drop=True)
+    with tempfile.TemporaryDirectory() as td:
+        images = load_or_build_image_cache(df, data_dir / "test", "test", cache_root=Path(td))
+        astro = _astro_cached(images, Path(td), "test")
+    return {"df": df, "ids": df["id"].to_numpy(), "images": images, "astro": astro}
+
+
 def to_labels(preds: np.ndarray, scores: np.ndarray, tau: float) -> list[str]:
     return [UNKNOWN_LABEL if float(s) > tau else KNOWN_CLASSES[int(c)] for c, s in zip(preds, scores)]
 
@@ -83,13 +96,14 @@ def main() -> None:
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     p.add_argument("--weights-dir", type=Path, default=DEFAULT_WEIGHTS_DIR)
+    p.add_argument("--test-csv", type=Path, default=None, help="competition mode: ids to answer (any order/subset); images in <data-dir>/test/")
     p.add_argument("--out", type=Path, default=Path("submissions/submission.csv"))
     a = p.parse_args()
     t0 = time.perf_counter()
     dev = get_device()
     net, scorer, meta, total = load_run(a.run, a.weights_dir, dev)
     fusion = a.fusion or meta["active_fusion"]
-    T = load_test_bundle(a.data_dir, a.cache_dir)
+    T = load_test_from_csv(a.data_dir, a.test_csv) if a.test_csv else load_test_bundle(a.data_dir, a.cache_dir)
     _, blocks, preds = predict_arrays(net, scorer, meta, T["images"], T["astro"], dev)
     tau = tau_for(meta, fusion, a.q)
     sub = pd.DataFrame({"id": T["ids"], "label": to_labels(preds, blocks[fusion], tau)})
