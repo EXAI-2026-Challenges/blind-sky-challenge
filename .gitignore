@@ -8,3 +8,8 @@ base/*.safetensors
 __pycache__/
 
 
+base/teachers/*.safetensors
+outputs_v7/
+submissions_v7/
+v7_results/
+*.pyc

@@ -1,0 +1,12 @@
+
+$ -m v7.train_v7 dual --run v7_dual_r8_ens3t --from-run v7_base_soup --ft-teachers nano,base,maxvit --frz-teachers base,maxvit --rank 8 --epochs 14 --fdv-epochs 14 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats --teacher-dir /tmp/v7_scratch/teachers
+[train_v7] dual run=v7_dual_r8_ens3t device=cuda (STRICTLY TEST-FREE & LEAK-FREE)
+[v7_dual_r8_ens3t] added ftd(r=8, dw=False, teachers=['nano', 'base', 'maxvit']) -> 4,478,216/5,000,000 elems
+[v7_dual_r8_ens3t:ftd] teacher temps=[0.5906328424408845, 0.6553366108033276, 0.4983000605078984] dim=2432
+[v7_dual_r8_ens3t:ftd] ep 01/14 (132s) | es acc=0.9780 kl=0.3303 rel=0.0198 cos=0.0862
+[v7_dual_r8_ens3t:ftd] ep 02/14 (115s) | es acc=0.9900 kl=0.0748 rel=0.0093 cos=0.0579
+[v7_dual_r8_ens3t:ftd] ep 03/14 (121s) | es acc=0.9920 kl=0.0504 rel=0.0076 cos=0.0521
+[v7_dual_r8_ens3t:ftd] ep 04/14 (116s) | es acc=0.9880 kl=0.0471 rel=0.0067 cos=0.0486
+[v7_dual_r8_ens3t:ftd] ep 05/14 (115s) | es acc=0.9900 kl=0.0437 rel=0.0063 cos=0.0467
+[v7_dual_r8_ens3t:ftd] ep 06/14 (115s) | es acc=0.9900 kl=0.0419 rel=0.0059 cos=0.0451
+[v7_dual_r8_ens3t:ftd] ep 07/14 (115s) | es acc=0.9900 kl=0.0401 rel=0.0058 cos=0.0441

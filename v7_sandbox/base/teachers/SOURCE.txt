@@ -1,0 +1,24 @@
+Repo ID: mwalmsley/zoobot-encoder-convnext_nano
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-convnext_nano
+Commit SHA: 494bae25811233bb6cec2389322b09866bfdbe08
+Download Date: 2026-12-04
+Arch: timm convnext_nano
+Elements: 14952560
+Usage: TRAINING-ONLY frozen teacher (never in weights/, never loaded by predict)
+
+Repo ID: mwalmsley/zoobot-encoder-convnext_base
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-convnext_base
+Commit SHA: 83443aa79fbec1618360e422f66994ec5b809508
+Download Date: 2026-12-05
+Arch: timm convnext_base
+Elements: 87566464
+Usage: TRAINING-ONLY frozen/FT teacher (never in weights/, never loaded by predict)
+
+Repo ID: mwalmsley/zoobot-encoder-maxvit_rmlp_small_rw_224
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-maxvit_rmlp_small_rw_224
+Commit SHA: 266b474287989cb235043559ee9554bb4b9284b7
+Download Date: 2026-12-05
+Arch: timm maxvit_rmlp_small_rw_224
+Elements: 64186046
+Usage: TRAINING-ONLY frozen/FT teacher (never in weights/, never loaded by predict)
+

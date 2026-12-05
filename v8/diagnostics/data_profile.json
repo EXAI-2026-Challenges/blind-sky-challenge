@@ -1,0 +1,20 @@
+{
+  "rows": 10000,
+  "unique_ids": 10000,
+  "label_counts": {
+    "altair": 2000,
+    "deneb": 2000,
+    "naos": 2000,
+    "hadar": 2000,
+    "vega": 2000
+  },
+  "identical_decoded_groups": 0,
+  "duplicate_rows": 0,
+  "duplicate_groups_across_v6_split": 0,
+  "descriptor_count": 88,
+  "nonfinite_descriptors": 0,
+  "roughness_size_spearman": {
+    "naos": -0.6105190410361725,
+    "vega": -0.6340553921782889
+  }
+}
