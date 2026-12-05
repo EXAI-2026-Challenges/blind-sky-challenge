@@ -1,0 +1,8 @@
+Repo ID: mwalmsley/zoobot-encoder-convnext_nano
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-convnext_nano
+Commit SHA: 494bae25811233bb6cec2389322b09866bfdbe08
+Download Date: 2026-12-04
+Arch: timm convnext_nano
+Elements: 14952560
+Usage: TRAINING-ONLY frozen teacher (never in weights/, never loaded by predict)
+
