@@ -36,14 +36,32 @@ def descriptors(images: np.ndarray) -> np.ndarray:
     return values
 
 
-def data_audit(data: Path, out: Path) -> tuple:
+def load_images_and_descriptors(
+    data: Path, split: str, ids: np.ndarray, decoded_cache: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if decoded_cache is not None:
+        try:
+            cached_ids = np.load(decoded_cache / f"{split}_ids.npy", allow_pickle=False)
+            astro = np.load(decoded_cache / f"{split}_astro_88d.npy", allow_pickle=False)
+            images = np.load(decoded_cache / f"{split}_images.npy", mmap_mode="r", allow_pickle=False)
+            if (np.array_equal(ids, cached_ids) and images.shape == (len(ids), 256, 256, 3)
+                    and images.dtype == np.uint8 and astro.shape == (len(ids), ASTRO_DIM)
+                    and np.isfinite(astro).all()):
+                print(f"[v8] Reusing ID-aligned decoded {split} cache", flush=True)
+                return images, astro
+        except (OSError, ValueError):
+            pass
+    images = images_for(data / split, ids)
+    return images, descriptors(images)
+
+
+def data_audit(data: Path, out: Path, decoded_cache: Path | None = None) -> tuple:
     train = load_train_df(data)
     ids = train.id.to_numpy(dtype=str)
     if len(set(ids)) != len(ids) or set(train.label) != set(KNOWN_CLASSES):
         raise ValueError("Training CSV must have unique IDs and the five known classes")
     tr, holdout = build_holdout_split(train)
-    images = images_for(data / "train", ids)
-    astro = descriptors(images)
+    images, astro = load_images_and_descriptors(data, "train", ids, decoded_cache)
     hashes = [hashlib.blake2b(img, digest_size=16).hexdigest() for img in images]
     buckets = Counter(hashes)
     roughness_size = {}

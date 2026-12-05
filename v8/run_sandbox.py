@@ -30,7 +30,7 @@ from v6.predict_v6 import tau_for_v6
 from v8 import audit
 from v8.extraction import extract, model_elements, read_cache, sha256, take_features, write_json
 from v8.scoring import (
-    Adjustments, FAMILIES, FUSION, PRIORS, PROBE_KINDS, QUALITY, SPIRALS, VARIANTS,
+    Adjustments, FAMILIES, FUSION, PRIORS, PROBE_KINDS, PROBE_VARIANT, QUALITY, SPIRALS, VARIANTS,
     Predictions, choose_challenger, make_probes, predict_labels, promotion_gate, proxy_metrics, threshold,
 )
 
@@ -109,7 +109,7 @@ class Study:
         for key, value in self.adjustments.tensors.items():
             if key.startswith(f"{variant}_") or (variant == "morphology" and key in ("quality_center", "quality_scale")):
                 tensors[key] = value
-        return tensors
+        return {key: np.array(value, order="C") for key, value in tensors.items()}
 
     @classmethod
     def restore(cls, original, tensors: dict[str, np.ndarray]) -> Study:
@@ -140,7 +140,7 @@ def load_incumbent(artifacts: Path):
     scorer, meta = load_bank_v6(bank)
     if (meta["run_name"] != RUN or meta["model_filename"] != model.name
             or meta["views"] != ["ftd", "fdv"] or FUSION not in meta["cal_fusions"]
-            or meta["ftd_logit_w"] != 0.5):
+            or scorer.ftd_logit_w != 0.5):
         raise ValueError("Bank does not match the v6 dual winner")
     return model, bank, csv, count, scorer, meta
 
@@ -261,8 +261,7 @@ def test_predictions(
     if (list(sample.columns) != ["id", "label"] or len(set(ids)) != len(ids)
             or sample.id.duplicated().any() or set(sample.id) != set(ids)):
         raise ValueError("Competition test IDs do not match sample_submission.csv")
-    images = audit.images_for(args.data_dir / "test", ids)
-    astro = audit.descriptors(images)
+    images, astro = audit.load_images_and_descriptors(args.data_dir, "test", ids, args.decoded_cache)
     dataset = sha256(args.data_dir / "test.csv")
     identity = cache_identity(provenance["model_sha256"], dataset, provenance["source_commit"], "test")
     report["test_csv_sha256"] = dataset
@@ -327,7 +326,7 @@ def test_predictions(
 def run(args, budget: Budget, manifest: dict) -> tuple[str, str]:
     out = args.out_dir
     with budget.phase("training data audit", 8):
-        df, images, astro, tr, held = audit.data_audit(args.data_dir, out)
+        df, images, astro, tr, held = audit.data_audit(args.data_dir, out, args.decoded_cache)
         audit.plot_profiles(out)
         profile = json.loads((out / "data_profile.json").read_text())
         if profile["duplicate_groups_across_v6_split"]:
@@ -359,15 +358,28 @@ def run(args, budget: Budget, manifest: dict) -> tuple[str, str]:
 
         clean_dev, dev_probes, _ = load_split(dev, "development")
         clean_audit, audit_probes, pairs = load_split(held_audit, "audit")
+        if args.train_probe_head:
+            rng = np.random.default_rng(43)
+            fit_ids = np.concatenate([rng.choice(tr[y[tr] == c], size=360, replace=False) for c in SPIRALS])
+            print(f"[v8] Generating training-only probes from {len(fit_ids)} spirals", flush=True)
+            fit_probes = [make_probes(images[row], str(ids[row])) for row in fit_ids]
+            fit_astro = [
+                audit.descriptors(np.stack([probe[k] for probe in fit_probes]))
+                for k in ("attenuation_sham", "attenuation_edit")
+            ]
         del images
 
     with budget.phase("scoring and locked audit", 43):
         bins = {k: np.quantile(astro[tr, col], (0.25, 0.50, 0.75)) for k, col in QUALITY.items()}
         write_json(out / "quality_bins.json", {k: v.tolist() for k, v in bins.items()})
         study = fit_study(original, bank, clean_dev, y[dev], y[tr], astro[tr])
+        variants = VARIANTS
+        if args.train_probe_head:
+            study.adjustments.fit_probe_head(astro[fit_ids], *fit_astro)
+            variants += (PROBE_VARIANT,)
         thresholds = {}
-        development, rows = assess(study, VARIANTS, clean_dev, dev_probes, y[dev], thresholds, "dev", bins, out)
-        payloads = {v: study.export(v, thresholds[v]) for v in VARIANTS[1:]}
+        development, rows = assess(study, variants, clean_dev, dev_probes, y[dev], thresholds, "dev", bins, out)
+        payloads = {v: study.export(v, thresholds[v]) for v in variants[1:]}
         totals = {v: elements + sum(int(a.size) for a in p.values()) for v, p in payloads.items()}
         chosen = choose_challenger(y[dev], development, totals)
         lock = {"challenger": chosen, "thresholds": thresholds, "inference_elements": totals}
@@ -383,26 +395,27 @@ def run(args, budget: Budget, manifest: dict) -> tuple[str, str]:
         manifest.update(challenger=chosen, challenger_elements=totals[chosen])
 
     with budget.phase("test prediction and invariance", 55):
-        # Round-trip the exact tensors used for scoring before checking exported predictions.
-        payload = payloads[chosen]
+        exported_study = study
         candidate = out / ".postprocess.partial"
-        save_file(payload, candidate, metadata={
-            "variant": chosen, "model_sha256": hashes["model_sha256"], "bank_sha256": hashes["bank_sha256"],
-        })
-        restored = Study.restore(original, load_file(candidate))
-        old_labels = predict_labels(*study.scores(chosen, clean_audit), thresholds[chosen])
-        new_labels = predict_labels(*restored.scores(chosen, clean_audit), thresholds[chosen])
-        if not np.array_equal(old_labels, new_labels):
-            raise ValueError("Fitted scoring artifact did not reproduce audit labels")
+        if report["passed"]:
+            # Round-trip the exact tensors used for scoring before checking exported predictions.
+            save_file(payloads[chosen], candidate, metadata={
+                "variant": chosen, "model_sha256": hashes["model_sha256"], "bank_sha256": hashes["bank_sha256"],
+            })
+            exported_study = Study.restore(original, load_file(candidate))
+            old_labels = predict_labels(*study.scores(chosen, clean_audit), thresholds[chosen])
+            new_labels = predict_labels(*exported_study.scores(chosen, clean_audit), thresholds[chosen])
+            if not np.array_equal(old_labels, new_labels):
+                raise ValueError("Fitted scoring artifact did not reproduce audit labels")
         status, message = test_predictions(
-            args, model, reference_csv, original, meta, restored, chosen, thresholds, clean_dev, clean_audit,
+            args, model, reference_csv, original, meta, exported_study, chosen, thresholds, clean_dev, clean_audit,
             y[dev], y[held_audit],
             hashes | {"source_commit": manifest["cache_source"]}, manifest, report["passed"],
         )
         if status == "candidate_ready":
             candidate.replace(out / "postprocess.safetensors")
         else:
-            candidate.unlink()
+            candidate.unlink(missing_ok=True)
         return status, message
 
 
@@ -419,7 +432,7 @@ def predict(args) -> None:
     if metadata.get("model_sha256") != sha256(model) or metadata.get("bank_sha256") != sha256(bank):
         raise ValueError("Fitted scoring artifact was built for a different v6 winner")
     variant = metadata.get("variant")
-    if variant not in VARIANTS[1:]:
+    if variant not in (*VARIANTS[1:], PROBE_VARIANT):
         raise ValueError("Invalid fitted scoring variant")
     tensors = load_file(args.fitted)
     if model_elements(model) + sum(v.size for v in tensors.values()) >= MAX_INFERENCE_PARAMS:
@@ -450,7 +463,9 @@ def main() -> None:
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, default=Path("v8_results"))
     parser.add_argument("--cache-dir", type=Path, default=Path("cache/v8"))
+    parser.add_argument("--decoded-cache", type=Path, help="Optional local, ID-aligned decoded images and astro features")
     parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--train-probe-head", action="store_true", help="Fit and evaluate an additional compact scoring head")
     parser.add_argument("--max-seconds", type=float, default=3600)
     parser.add_argument("--elapsed-seconds", type=float, default=0)
     parser.add_argument("--fitted", type=Path, help="Predict with previously exported v8 scoring tensors")
@@ -466,8 +481,9 @@ def main() -> None:
     args.devices = tuple(d.strip() for d in args.devices.split(",") if d.strip())
     if args.devices != ("cpu",):
         import torch
-        if len(args.devices) != 2 or set(args.devices) != {"0", "1"} or torch.cuda.device_count() < 2:
-            parser.error("GPU mode requires two visible GPUs. Use --devices cpu for a local smoke run.")
+        valid_devices = args.devices == ("0",) or (len(args.devices) == 2 and set(args.devices) == {"0", "1"})
+        if not valid_devices or torch.cuda.device_count() < len(args.devices):
+            parser.error("Choose --devices 0 for one GPU, --devices 0,1 for two, or --devices cpu.")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if any(args.out_dir.iterdir()):
         parser.error("--out-dir must be empty")

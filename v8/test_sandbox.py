@@ -9,6 +9,7 @@ import zipfile
 
 import numpy as np
 import pandas as pd
+from safetensors.numpy import load_file, save_file
 
 from ood_scoring import RankProbitCalibrator
 from v8.audit import package
@@ -16,7 +17,7 @@ from v8.extraction import KEYS, read_cache, save_cache, write_json
 from v8.run_sandbox import Budget, Study, Tensors, TimeBudgetExceeded, compare_csv, predicted_csv
 from v8.run_sandbox import test_predictions as evaluate_predictions
 from v8.scoring import (
-    Adjustments, PROBE_KINDS, Predictions, make_probes, promotion_gate, proxy_metrics,
+    Adjustments, PROBE_KINDS, PROBE_VARIANT, Predictions, make_probes, promotion_gate, proxy_metrics,
 )
 
 
@@ -69,7 +70,10 @@ class SandboxTests(unittest.TestCase):
         scores = rng.normal(size=len(y))
         study = Study(Scorer(), Adjustments.fit(astro, y, scores))
         for variant in ("quality", "morphology"):
-            restored = Study.restore(Scorer(), study.export(variant, 0.5))
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "fitted.safetensors"
+                save_file(study.export(variant, 0.5), path)
+                restored = Study.restore(Scorer(), load_file(path))
             np.testing.assert_array_equal(
                 study.adjustments.apply(variant, astro, y, scores),
                 restored.adjustments.apply(variant, astro, y, scores),
@@ -87,6 +91,24 @@ class SandboxTests(unittest.TestCase):
             np.testing.assert_array_equal(image[120:135, 120:135], generated[120:135, 120:135])
             np.testing.assert_array_equal(image[:20], generated[:20])
         self.assertFalse(np.array_equal(probes["phase_edit"], probes["phase_sham"]))
+
+    def test_trained_probe_head_exports_and_leaves_nonspiral_rows_unchanged(self):
+        rng = np.random.default_rng(42)
+        astro = rng.uniform(0.1, 4, size=(100, 88))
+        y = np.repeat(np.arange(5), 20)
+        edited = astro.copy()
+        edited[:, 47] -= 2
+        baseline = np.zeros(len(y))
+        adjustments = Adjustments.fit(astro, y, baseline)
+        adjustments.fit_probe_head(astro, astro, edited)
+        tensors = {k: np.asarray(v) for k, v in adjustments.tensors.items() if k.startswith(PROBE_VARIANT)}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "head.safetensors"
+            save_file(tensors, path)
+            restored = Adjustments(load_file(path))
+            predicted = restored.apply(PROBE_VARIANT, edited, y, baseline)
+        np.testing.assert_array_equal(predicted[y < 3], baseline[y < 3])
+        self.assertGreater(predicted[y >= 3].mean(), restored.apply(PROBE_VARIANT, astro, y, baseline)[y >= 3].mean())
 
     def test_timeout_can_still_package_completed_diagnostics(self):
         budget = Budget(time.monotonic() - 60, 60, {})
@@ -118,7 +140,7 @@ class SandboxTests(unittest.TestCase):
             pd.DataFrame({"id": ids}).to_csv(path / "test.csv", index=False)
             predicted_csv(path / "sample_submission.csv", ids[::-1], np.arange(5)[::-1])
             predicted_csv(path / "reference.csv", ids, np.arange(5))
-            args = SimpleNamespace(data_dir=path, out_dir=path)
+            args = SimpleNamespace(data_dir=path, out_dir=path, decoded_cache=None)
             scorer = Scorer()
             study = Study(scorer, Adjustments({}))
             meta = {"cal_fusions": {"S_dual_lite": np.zeros(5)}}
