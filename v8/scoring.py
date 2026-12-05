@@ -6,13 +6,14 @@ import hashlib
 
 import cv2
 import numpy as np
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import LogisticRegression, Ridge
 
 from config import CLASS_TO_IDX, KNOWN_CLASSES
 from ood_scoring import smoothed_val_quantile
 
 FUSION = "S_dual_lite"
 VARIANTS = ("v6", "quality", "morphology", "ftd_025", "ftd_075")
+PROBE_VARIANT = "probe_head"
 SPIRALS = (CLASS_TO_IDX["naos"], CLASS_TO_IDX["vega"])
 QUALITY = {"sky_noise": 3, "peak_snr": 4, "half_light_radius": 16, "axis_ratio": 24, "centroid_offset": 27}
 MORPHOLOGY = (47, 57, 58, 62)
@@ -62,7 +63,31 @@ class Adjustments:
         tensors["morphology_center"], tensors["morphology_scale"] = robust_scale(np.concatenate(distance))
         return cls(tensors)
 
+    def fit_probe_head(self, clean: np.ndarray, sham: np.ndarray, edited: np.ndarray) -> None:
+        # Fit only on attenuation from the 8,500-row fit pool. Phase disruption
+        # stays unseen until development and tests whether the head transfers.
+        columns = (*QUALITY.values(), *MORPHOLOGY, 61, 64, 65, 77, 78)
+        center, scale = robust_scale(clean[:, columns].astype(np.float64))
+        inputs = [(a[:, columns].astype(np.float64) - center) / scale for a in (clean, sham, edited)]
+        labels = np.repeat((0, 0, 1), [len(a) for a in inputs])
+        clf = LogisticRegression(C=0.1, class_weight="balanced", max_iter=500)
+        clf.fit(np.clip(np.concatenate(inputs), -5, 5), labels)
+        known_logit = clf.decision_function(np.clip(inputs[0], -5, 5))
+        mid, spread = robust_scale(known_logit)
+        self.tensors.update({
+            "probe_head_columns": np.array(columns, dtype=np.int64),
+            "probe_head_center": center, "probe_head_scale": scale,
+            "probe_head_coef": clf.coef_[0], "probe_head_intercept": clf.intercept_[0] - mid,
+            "probe_head_logit_scale": spread,
+        })
+
     def apply(self, variant: str, astro: np.ndarray, preds: np.ndarray, baseline: np.ndarray) -> np.ndarray:
+        if variant == PROBE_VARIANT:
+            t = self.tensors
+            features = (astro[:, t["probe_head_columns"]] - t["probe_head_center"]) / t["probe_head_scale"]
+            logits = np.clip(features, -5, 5) @ t["probe_head_coef"] + t["probe_head_intercept"]
+            correction = np.clip(logits / t["probe_head_logit_scale"], -4.0, 6.0)
+            return baseline + 0.15 * np.where(np.isin(preds, SPIRALS), correction, 0.0)
         if variant not in ("quality", "morphology"):
             return baseline
 
@@ -174,9 +199,10 @@ def promotion_gate(
 
 
 def choose_challenger(y: np.ndarray, results: dict[str, Predictions], elements: dict[str, int]) -> str:
-    return max(VARIANTS[1:], key=lambda name: (
+    variants = tuple(name for name in results if name != "v6")
+    return max(variants, key=lambda name: (
         round(min(proxy_gain(y, results["v6"], results[name], family) for family in FAMILIES), 12),
-        -elements[name], -VARIANTS.index(name),
+        -elements[name], -variants.index(name),
     ))
 
 
