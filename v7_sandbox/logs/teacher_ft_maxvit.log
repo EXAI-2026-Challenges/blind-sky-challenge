@@ -1,0 +1,107 @@
+
+$ -m v7.teachers_v7 --teacher maxvit --lp-epochs 5 --ft-epochs 8 --bs 32 --grad-accum 2 --grad-ckpt --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:maxvit] LP 5ep (236s) | es_loss=0.5801 acc=0.7680
+[v7_teacher:maxvit] FT ep 01/8 (241s) | tr=0.5887 | es_loss=0.1128 acc=0.9760
+[v7_teacher:maxvit] FT ep 02/8 (212s) | tr=0.3360 | es_loss=0.0761 acc=0.9860
+[v7_teacher:maxvit] FT ep 03/8 (217s) | tr=0.3040 | es_loss=0.0737 acc=0.9860
+[v7_teacher:maxvit] FT ep 04/8 (217s) | tr=0.2881 | es_loss=0.0679 acc=0.9880
+[v7_teacher:maxvit] FT ep 05/8 (222s) | tr=0.2782 | es_loss=0.0628 acc=0.9920
+[v7_teacher:maxvit] FT ep 06/8 (209s) | tr=0.2660 | es_loss=0.0624 acc=0.9900
+[v7_teacher:maxvit] FT ep 07/8 (202s) | tr=0.2598 | es_loss=0.0632 acc=0.9900
+
+$ -m v7.teachers_v7 --teacher maxvit --lp-epochs 5 --ft-epochs 8 --bs 32 --grad-accum 2 --grad-ckpt --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:maxvit] LP 5ep (238s) | es_loss=0.5490 acc=0.7720
+[v7_teacher:maxvit] FT ep 01/8 (237s) | tr=0.5843 | es_loss=0.1102 acc=0.9820
+[v7_teacher:maxvit] FT ep 02/8 (212s) | tr=0.3335 | es_loss=0.0691 acc=0.9900
+[v7_teacher:maxvit] FT ep 03/8 (217s) | tr=0.3025 | es_loss=0.0664 acc=0.9940
+[v7_teacher:maxvit] FT ep 04/8 (219s) | tr=0.2853 | es_loss=0.0691 acc=0.9860
+[v7_teacher:maxvit] FT ep 05/8 (219s) | tr=0.2766 | es_loss=0.0738 acc=0.9820
+[v7_teacher:maxvit] FT ep 06/8 (202s) | tr=0.2646 | es_loss=0.0697 acc=0.9880
+[v7_teacher:maxvit] FT ep 07/8 (201s) | tr=0.2593 | es_loss=0.0703 acc=0.9840
+
+$ -m v7.teachers_v7 --teacher maxvit --lp-epochs 5 --ft-epochs 8 --bs 32 --grad-accum 2 --grad-ckpt --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/tmp/v7_scratch/repo/v7/teachers_v7.py", line 492, in <module>
+    main()
+    ~~~~^^
+  File "/tmp/v7_scratch/repo/v7/teachers_v7.py", line 411, in main
+    emb = embed_backbone(model.backbone, x)["emb_final"].float()
+          ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/tmp/v7_scratch/repo/v7/teachers_v7.py", line 149, in embed_backbone
+    fm = backbone.forward_features(x01_224)  # (B, C, 7, 7)
+  File "/usr/local/lib/python3.13/dist-packages/timm/models/maxxvit.py", line 1569, in forward_features
+    x = self.stages(x)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/container.py", line 253, in forward
+    input = module(input)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/timm/models/maxxvit.py", line 1263, in forward
+    x = checkpoint_seq(self.blocks, x)
+  File "/usr/local/lib/python3.13/dist-packages/timm/models/_manipulate.py", line 279, in checkpoint_seq
+    x = torch.utils.checkpoint.checkpoint(
+        run_function(start, end, functions),
+        x,
+        use_reentrant=use_reentrant,
+    )
+  File "/usr/local/lib/python3.13/dist-packages/torch/_compile.py", line 54, in inner
+    return disable_fn(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/torch/_dynamo/eval_frame.py", line 1263, in _fn
+    return fn(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/torch/utils/checkpoint.py", line 512, in checkpoint
+    ret = function(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/timm/models/_manipulate.py", line 262, in forward
+    _x = functions[j](_x)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/timm/models/maxxvit.py", line 1115, in forward
+    x = self.conv(x)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/timm/models/maxxvit.py", line 627, in forward
+    x = self.conv2_kxk(x)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/conv.py", line 553, in forward
+    return self._conv_forward(input, self.weight, self.bias)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/torch/nn/modules/conv.py", line 548, in _conv_forward
+    return F.conv2d(
+           ~~~~~~~~^
+        input, weight, bias, self.stride, self.padding, self.dilation, self.groups
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+KeyboardInterrupt
+
+$ -m v7.teachers_v7 --teacher maxvit --lp-epochs 5 --ft-epochs 8 --bs 32 --grad-accum 2 --grad-ckpt --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:maxvit] LP 5ep (264s) | es_loss=0.5536 acc=0.7820
+[v7_teacher:maxvit] FT ep 01/8 (228s) | tr=0.5703 | es_loss=0.1182 acc=0.9720
+[v7_teacher:maxvit] FT ep 02/8 (216s) | tr=0.3312 | es_loss=0.0752 acc=0.9880
+[v7_teacher:maxvit] FT ep 03/8 (216s) | tr=0.3072 | es_loss=0.0665 acc=0.9880
+[v7_teacher:maxvit] FT ep 04/8 (212s) | tr=0.2873 | es_loss=0.0686 acc=0.9840
+[v7_teacher:maxvit] FT ep 05/8 (215s) | tr=0.2747 | es_loss=0.0606 acc=0.9920
+[v7_teacher:maxvit] FT ep 06/8 (215s) | tr=0.2682 | es_loss=0.0618 acc=0.9920
+[v7_teacher:maxvit] FT ep 07/8 (215s) | tr=0.2598 | es_loss=0.0649 acc=0.9900
+[v7_teacher:maxvit] FT ep 08/8 (212s) | tr=0.2545 | es_loss=0.0638 acc=0.9880
+[v7_teacher:maxvit] Post-hoc untouched cal(1500): loss=0.0982 acc=0.9740 f1=0.9740
+[v7_teacher:maxvit] cached diagnostic oracle -> /tmp/v7_scratch/teachers/oracle_ft_maxvit_s42.npz (cal_acc_d4=0.9753)
+[v7_teacher:maxvit] done in 39.2 min -> /tmp/v7_scratch/teachers/ft_maxvit_s42.safetensors

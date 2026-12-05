@@ -1,0 +1,127 @@
+
+$ -m v7.train_v7 base_soup --run v7_base_soup --seeds 42,7,1234 --lp-epochs 10 --ft-epochs 10 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats
+[train_v7] base_soup run=v7_base_soup device=cuda (STRICTLY TEST-FREE & LEAK-FREE)
+[base_soup] seed=42 finished | es_f1=0.9860 es_loss=0.0868
+[base_soup] seed=7 finished | es_f1=0.9860 es_loss=0.0875
+[base_soup] seed=1234 finished | es_f1=0.9860 es_loss=0.0868
+[base_soup] SOUP (3 seeds) | es_f1=0.9860 es_loss=0.0869
+[base_soup] selected: soup
+[v7_base_soup] fp32 8xD4 fast224 extraction 141s | cal_acc T=0.9727
+[v7_base_soup] exported 4,056,018/5,000,000 elems (PASS) + v7 bank
+[train_v7] v7_base_soup done in 38.2 min
+
+$ -m v7.evaluate_v7 --run v7_base_soup --ref-run v7_base_soup --export-csvs --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats --teacher-dir /tmp/v7_scratch/teachers --submissions-dir /tmp/v7_scratch/submissions_v7
+
+[eval_v7] v7_base_soup: 4,056,018/5,000,000 elems | views=[] | cal_acc=0.9727
+
+=== v7_base_soup (pi=0.297 [LB-pinned]) ===
+  block / fusion   |   q90  |   q91  |   q92  |   q93  |   q94  | m91-93 | m90-94 | unk92  | d8   d9 | nest92
+  B_react5         | 0.7448 | 0.7487 | 0.7481 | 0.7453 | 0.7493 | 0.7473 | 0.7472 | 30.66% | 0.97 3.30 |   —   
+  B_react5_2side   | 0.7361 | 0.7431 | 0.7384 | 0.7418 | 0.7351 | 0.7411 | 0.7389 | 30.24% | 0.98 3.26 |   —   
+  B_spatial4       | 0.6194 | 0.6096 | 0.5961 | 0.5760 | 0.5664 | 0.5939 | 0.5935 | 24.15% | 1.12 2.75 |   —   
+  B_xmod88         | 0.3660 | 0.3695 | 0.3571 | 0.3356 | 0.3169 | 0.3541 | 0.3490 | 15.57% | 1.27 1.79 |   —   
+  B_studt          | 0.6803 | 0.6881 | 0.6788 | 0.6770 | 0.6778 | 0.6813 | 0.6804 | 27.60% | 1.10 3.02 |   —   
+  S_v4             | 0.7451 | 0.7519 | 0.7553 | 0.7565 | 0.7481 | 0.7545 | 0.7513 | 30.89% | 1.06 3.31 | 0.7598
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/tmp/v7_scratch/repo/v7/evaluate_v7.py", line 293, in <module>
+    main()
+    ~~~~^^
+  File "/tmp/v7_scratch/repo/v7/evaluate_v7.py", line 187, in main
+    r_sc, r_meta = load_bank_v7(a.weights_dir / a.ref_run / "train_bank.safetensors")
+                   ^^^^^^^^^^^^
+NameError: name 'load_bank_v7' is not defined. Did you mean: 'load_run_v7'?
+
+$ -m v7.train_v7 base_soup --run v7_base_soup --seeds 42,7,1234 --lp-epochs 10 --ft-epochs 10 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats
+[train_v7] base_soup run=v7_base_soup device=cuda (STRICTLY TEST-FREE & LEAK-FREE)
+[base_soup] seed=42 finished | es_f1=0.9860 es_loss=0.0871
+[base_soup] seed=7 finished | es_f1=0.9860 es_loss=0.0871
+[base_soup] seed=1234 finished | es_f1=0.9860 es_loss=0.0867
+[base_soup] SOUP (3 seeds) | es_f1=0.9860 es_loss=0.0869
+[base_soup] selected: soup
+[v7_base_soup] fp32 8xD4 fast224 extraction 142s | cal_acc T=0.9733
+[v7_base_soup] exported 4,056,018/5,000,000 elems (PASS) + v7 bank
+[train_v7] v7_base_soup done in 37.4 min
+
+$ -m v7.evaluate_v7 --run v7_base_soup --ref-run v7_base_soup --export-csvs --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats --teacher-dir /tmp/v7_scratch/teachers --submissions-dir /tmp/v7_scratch/submissions_v7
+
+[eval_v7] v7_base_soup: 4,056,018/5,000,000 elems | views=[] | cal_acc=0.9733
+
+=== v7_base_soup (pi=0.297 [LB-pinned]) ===
+  block / fusion   |   q90  |   q91  |   q92  |   q93  |   q94  | m91-93 | m90-94 | unk92  | d8   d9 | nest92
+  B_react5         | 0.7418 | 0.7503 | 0.7415 | 0.7497 | 0.7520 | 0.7471 | 0.7471 | 30.61% | 0.99 3.29 |   —   
+  B_react5_2side   | 0.7342 | 0.7456 | 0.7324 | 0.7407 | 0.7349 | 0.7396 | 0.7376 | 30.12% | 0.99 3.26 |   —   
+  B_spatial4       | 0.7470 | 0.7412 | 0.7128 | 0.7025 | 0.6745 | 0.7188 | 0.7156 | 29.15% | 1.24 3.31 |   —   
+  B_xmod88         | 0.3655 | 0.3706 | 0.3614 | 0.3356 | 0.3169 | 0.3559 | 0.3500 | 15.64% | 1.28 1.78 |   —   
+  B_studt          | 0.6731 | 0.6876 | 0.6751 | 0.6842 | 0.6848 | 0.6823 | 0.6810 | 27.68% | 1.12 2.98 |   —   
+  S_v4             | 0.7562 | 0.7668 | 0.7730 | 0.7730 | 0.7655 | 0.7709 | 0.7669 | 31.56% | 1.12 3.36 | 0.7714
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/tmp/v7_scratch/repo/v7/evaluate_v7.py", line 293, in <module>
+    main()
+    ~~~~^^
+  File "/tmp/v7_scratch/repo/v7/evaluate_v7.py", line 187, in main
+    r_sc, r_meta = load_bank_v7(a.weights_dir / a.ref_run / "train_bank.safetensors")
+                   ^^^^^^^^^^^^
+NameError: name 'load_bank_v7' is not defined. Did you mean: 'load_run_v7'?
+
+$ -m v7.evaluate_v7 --run v7_base_soup --ref-run v7_base_soup --export-csvs --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats --teacher-dir /tmp/v7_scratch/teachers --submissions-dir /tmp/v7_scratch/submissions_v7
+
+[eval_v7] v7_base_soup: 4,056,018/5,000,000 elems | views=[] | cal_acc=0.9733
+
+=== v7_base_soup (pi=0.297 [LB-pinned]) ===
+  block / fusion   |   q90  |   q91  |   q92  |   q93  |   q94  | m91-93 | m90-94 | unk92  | d8   d9 | nest92
+  B_react5         | 0.7418 | 0.7503 | 0.7415 | 0.7497 | 0.7520 | 0.7471 | 0.7471 | 30.61% | 0.99 3.29 |   —   
+  B_react5_2side   | 0.7342 | 0.7456 | 0.7324 | 0.7407 | 0.7349 | 0.7396 | 0.7376 | 30.12% | 0.99 3.26 |   —   
+  B_spatial4       | 0.7470 | 0.7412 | 0.7128 | 0.7025 | 0.6745 | 0.7188 | 0.7156 | 29.15% | 1.24 3.31 |   —   
+  B_xmod88         | 0.3655 | 0.3706 | 0.3614 | 0.3356 | 0.3169 | 0.3559 | 0.3500 | 15.64% | 1.28 1.78 |   —   
+  B_studt          | 0.6731 | 0.6876 | 0.6751 | 0.6842 | 0.6848 | 0.6823 | 0.6810 | 27.68% | 1.12 2.98 |   —   
+  S_v4             | 0.7562 | 0.7668 | 0.7730 | 0.7730 | 0.7655 | 0.7709 | 0.7669 | 31.56% | 1.12 3.36 | 0.7714
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/tmp/v7_scratch/repo/v7/evaluate_v7.py", line 293, in <module>
+    main()
+    ~~~~^^
+  File "/tmp/v7_scratch/repo/v7/evaluate_v7.py", line 192, in main
+    ref_te_s = r_sc.blocks(r_te, T["astro"])["S_v4"]
+               ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/tmp/v7_scratch/repo/v7/ood_v7.py", line 354, in blocks
+    raw = self.raw_scores(feats, astro)
+  File "/tmp/v7_scratch/repo/v7/ood_v7.py", line 322, in raw_scores
+    raw = self.v4.score({k: feats["T"][k] for k in T_KEYS}, astro)
+  File "/tmp/v7_scratch/repo/ood_scoring.py", line 383, in score
+    out["sp_hd_r1_std"] = self.sp_dets["sp_hd_r1_std"].score(feats["hd_r1_std"])
+                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/v7_scratch/repo/ood_scoring.py", line 286, in score
+    return _maha_min(xc, self.means, self.prec)
+  File "/tmp/v7_scratch/repo/ood_scoring.py", line 135, in _maha_min
+    sq[:, c] = np.sum((diff @ prec) * diff, axis=1)
+               ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/numpy/_core/fromnumeric.py", line 2344, in _sum_dispatcher
+    def _sum_dispatcher(a, axis=None, dtype=None, out=None, keepdims=None,
+    
+KeyboardInterrupt
+
+$ -m v7.evaluate_v7 --run v7_base_soup --ref-run v7_base_soup --export-csvs --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --weights-dir /tmp/v7_scratch/weights --outputs-dir /tmp/v7_scratch/outputs_v7 --scratch-dir /tmp/v7_scratch/feats --teacher-dir /tmp/v7_scratch/teachers --submissions-dir /tmp/v7_scratch/submissions_v7
+
+[eval_v7] v7_base_soup: 4,056,018/5,000,000 elems | views=[] | cal_acc=0.9733
+
+=== v7_base_soup (pi=0.297 [LB-pinned]) ===
+  block / fusion   |   q90  |   q91  |   q92  |   q93  |   q94  | m91-93 | m90-94 | unk92  | d8   d9 | nest92
+  B_react5         | 0.7418 | 0.7503 | 0.7415 | 0.7497 | 0.7520 | 0.7471 | 0.7471 | 30.61% | 0.99 3.29 |   —   
+  B_react5_2side   | 0.7342 | 0.7456 | 0.7324 | 0.7407 | 0.7349 | 0.7396 | 0.7376 | 30.12% | 0.99 3.26 |   —   
+  B_spatial4       | 0.7470 | 0.7412 | 0.7128 | 0.7025 | 0.6745 | 0.7188 | 0.7156 | 29.15% | 1.24 3.31 |   —   
+  B_xmod88         | 0.3655 | 0.3706 | 0.3614 | 0.3356 | 0.3169 | 0.3559 | 0.3500 | 15.64% | 1.28 1.78 |   —   
+  B_studt          | 0.6731 | 0.6876 | 0.6751 | 0.6842 | 0.6848 | 0.6823 | 0.6810 | 27.68% | 1.12 2.98 |   —   
+  S_v4             | 0.7562 | 0.7668 | 0.7730 | 0.7730 | 0.7655 | 0.7709 | 0.7669 | 31.56% | 1.12 3.36 | 0.7714
+
+[eval_v7] Gate 4 Oracle Ensemble: ['oracle_ft_base_s42', 'oracle_ft_nano_s42']
+
+=== 5-Gate Audit (ref=v7_base_soup, ref_q92=0.7730, ref_q93=0.7730) ===
+  S_v4        @q92 [HOLD] | Sim297=0.7730 m90-94=0.7669 | band=     n/a      | unk=31.56% (n=696,v=714) | +  0(100.0%) - 0( 0.0%) | G=01111
+  S_v4        @q93 [HOLD] | Sim297=0.7730 m90-94=0.7669 | band=     n/a      | unk=30.37% (n=732,v=731) | +  0(100.0%) - 0( 0.0%) | G=01111
+[eval_v7] CSVs -> /tmp/v7_scratch/submissions_v7/v7_base_soup (best=S_v4_q93)
+[eval_v7] done in 2.8 min -> /tmp/v7_scratch/outputs_v7/v7_base_soup/eval_v7_report.json

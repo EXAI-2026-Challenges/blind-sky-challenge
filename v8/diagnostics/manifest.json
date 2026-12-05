@@ -1,0 +1,19 @@
+{
+  "status": "missing_inputs",
+  "source_commit": "c745df7146475415157168aaae3f742759a94a61",
+  "devices": [
+    "0",
+    "1"
+  ],
+  "v8_runtime_sha256": "8ad6ad69b2db19e13c5392bcd3cddfa6a3418cb950a7627256ee74d2971b7981",
+  "cache_source": "c745df7146475415157168aaae3f742759a94a61:8ad6ad69b2db19e13c5392bcd3cddfa6a3418cb950a7627256ee74d2971b7981",
+  "timings_seconds": {
+    "training data audit": 208.385,
+    "incumbent and feature extraction": 0.0
+  },
+  "budget_seconds": 3600,
+  "reference_kaggle_score": 0.78426,
+  "train_csv_sha256": "92abd7d89ee48fcafc0263fa5689229d0f072199290160881ccaceff3558f13d",
+  "detail": "Mount the exact v6 winner files in --artifacts-dir. Missing model.safetensors, train_bank.safetensors, v6_dual_r8_S_dual_lite_q92.csv.",
+  "elapsed_seconds": 234.155
+}

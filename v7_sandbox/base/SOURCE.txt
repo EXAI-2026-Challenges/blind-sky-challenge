@@ -1,0 +1,6 @@
+Repo ID: mwalmsley/zoobot-encoder-efficientnet_b0
+URL: https://huggingface.co/mwalmsley/zoobot-encoder-efficientnet_b0
+Commit SHA: 48c010653c7670155ad8685d06d2dea0088a4a02
+Download Date: 2026-12-04
+Backbone Params: 4007548
+Total State Dict Elements (incl BN buffers): 4049613

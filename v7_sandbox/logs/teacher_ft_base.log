@@ -1,0 +1,28 @@
+
+$ -m v7.teachers_v7 --teacher base --lp-epochs 5 --ft-epochs 8 --bs 32 --grad-accum 2 --grad-ckpt --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:base] LP 5ep (202s) | es_loss=0.1080 acc=0.9740
+[v7_teacher:base] FT ep 01/8 (155s) | tr=0.3028 | es_loss=0.0831 acc=0.9820
+[v7_teacher:base] FT ep 02/8 (140s) | tr=0.2874 | es_loss=0.0837 acc=0.9760
+[v7_teacher:base] FT ep 03/8 (141s) | tr=0.2675 | es_loss=0.0797 acc=0.9820
+[v7_teacher:base] FT ep 04/8 (140s) | tr=0.2609 | es_loss=0.0760 acc=0.9780
+[v7_teacher:base] FT ep 05/8 (139s) | tr=0.2488 | es_loss=0.0745 acc=0.9840
+[v7_teacher:base] FT ep 06/8 (139s) | tr=0.2460 | es_loss=0.0760 acc=0.9800
+[v7_teacher:base] FT ep 07/8 (140s) | tr=0.2417 | es_loss=0.0771 acc=0.9820
+[v7_teacher:base] FT ep 08/8 (141s) | tr=0.2406 | es_loss=0.0761 acc=0.9800
+[v7_teacher:base] Post-hoc untouched cal(1500): loss=0.0919 acc=0.9767 f1=0.9767
+[v7_teacher:base] cached diagnostic oracle -> /tmp/v7_scratch/teachers/oracle_ft_base_s42.npz (cal_acc_d4=0.9793)
+[v7_teacher:base] done in 26.5 min -> /tmp/v7_scratch/teachers/ft_base_s42.safetensors
+
+$ -m v7.teachers_v7 --teacher base --lp-epochs 5 --ft-epochs 8 --bs 32 --grad-accum 2 --grad-ckpt --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:base] LP 5ep (198s) | es_loss=0.1064 acc=0.9760
+[v7_teacher:base] FT ep 01/8 (151s) | tr=0.3024 | es_loss=0.0834 acc=0.9800
+[v7_teacher:base] FT ep 02/8 (140s) | tr=0.2883 | es_loss=0.0761 acc=0.9820
+[v7_teacher:base] FT ep 03/8 (142s) | tr=0.2680 | es_loss=0.0784 acc=0.9840
+[v7_teacher:base] FT ep 04/8 (140s) | tr=0.2599 | es_loss=0.0825 acc=0.9840
+[v7_teacher:base] FT ep 05/8 (139s) | tr=0.2492 | es_loss=0.0754 acc=0.9860
+[v7_teacher:base] FT ep 06/8 (139s) | tr=0.2446 | es_loss=0.0796 acc=0.9860
+[v7_teacher:base] FT ep 07/8 (141s) | tr=0.2392 | es_loss=0.0786 acc=0.9840
+[v7_teacher:base] FT ep 08/8 (141s) | tr=0.2389 | es_loss=0.0774 acc=0.9860
+[v7_teacher:base] Post-hoc untouched cal(1500): loss=0.0902 acc=0.9800 f1=0.9800
+[v7_teacher:base] cached diagnostic oracle -> /tmp/v7_scratch/teachers/oracle_ft_base_s42.npz (cal_acc_d4=0.9793)
+[v7_teacher:base] done in 26.4 min -> /tmp/v7_scratch/teachers/ft_base_s42.safetensors

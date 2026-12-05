@@ -1,0 +1,32 @@
+
+$ -m v7.teachers_v7 --teacher nano --lp-epochs 8 --ft-epochs 10 --bs 64 --grad-accum 1 --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:nano] LP 8ep (246s) | es_loss=0.0963 acc=0.9800
+[v7_teacher:nano] FT ep 01/10 (43s) | tr=0.3233 | es_loss=0.0806 acc=0.9840
+[v7_teacher:nano] FT ep 02/10 (35s) | tr=0.3036 | es_loss=0.0680 acc=0.9860
+[v7_teacher:nano] FT ep 03/10 (33s) | tr=0.2838 | es_loss=0.0653 acc=0.9880
+[v7_teacher:nano] FT ep 04/10 (33s) | tr=0.2797 | es_loss=0.0659 acc=0.9880
+[v7_teacher:nano] FT ep 05/10 (34s) | tr=0.2665 | es_loss=0.0727 acc=0.9860
+[v7_teacher:nano] FT ep 06/10 (34s) | tr=0.2615 | es_loss=0.0770 acc=0.9800
+[v7_teacher:nano] FT ep 07/10 (33s) | tr=0.2550 | es_loss=0.0741 acc=0.9820
+[v7_teacher:nano] FT ep 08/10 (34s) | tr=0.2493 | es_loss=0.0730 acc=0.9820
+[v7_teacher:nano] FT ep 09/10 (34s) | tr=0.2429 | es_loss=0.0732 acc=0.9820
+[v7_teacher:nano] FT ep 10/10 (34s) | tr=0.2422 | es_loss=0.0741 acc=0.9840
+[v7_teacher:nano] Post-hoc untouched cal(1500): loss=0.0900 acc=0.9767 f1=0.9767
+[v7_teacher:nano] cached diagnostic oracle -> /tmp/v7_scratch/teachers/oracle_ft_nano_s42.npz (cal_acc_d4=0.9760)
+[v7_teacher:nano] done in 11.4 min -> /tmp/v7_scratch/teachers/ft_nano_s42.safetensors
+
+$ -m v7.teachers_v7 --teacher nano --lp-epochs 8 --ft-epochs 10 --bs 64 --grad-accum 1 --oracle-views 4 --data-dir /kaggle/input/competitions/exai-2026-blind-sky --cache-dir /tmp/v7_scratch/cache --scratch-dir /tmp/v7_scratch/teachers
+[v7_teacher:nano] LP 8ep (238s) | es_loss=0.0973 acc=0.9820
+[v7_teacher:nano] FT ep 01/10 (43s) | tr=0.3146 | es_loss=0.0790 acc=0.9860
+[v7_teacher:nano] FT ep 02/10 (35s) | tr=0.2971 | es_loss=0.0637 acc=0.9860
+[v7_teacher:nano] FT ep 03/10 (34s) | tr=0.2836 | es_loss=0.0598 acc=0.9900
+[v7_teacher:nano] FT ep 04/10 (34s) | tr=0.2833 | es_loss=0.0636 acc=0.9880
+[v7_teacher:nano] FT ep 05/10 (34s) | tr=0.2664 | es_loss=0.0693 acc=0.9860
+[v7_teacher:nano] FT ep 06/10 (34s) | tr=0.2597 | es_loss=0.0663 acc=0.9880
+[v7_teacher:nano] FT ep 07/10 (34s) | tr=0.2539 | es_loss=0.0652 acc=0.9880
+[v7_teacher:nano] FT ep 08/10 (34s) | tr=0.2453 | es_loss=0.0664 acc=0.9880
+[v7_teacher:nano] FT ep 09/10 (34s) | tr=0.2448 | es_loss=0.0669 acc=0.9880
+[v7_teacher:nano] FT ep 10/10 (34s) | tr=0.2428 | es_loss=0.0669 acc=0.9880
+[v7_teacher:nano] Post-hoc untouched cal(1500): loss=0.0948 acc=0.9767 f1=0.9767
+[v7_teacher:nano] cached diagnostic oracle -> /tmp/v7_scratch/teachers/oracle_ft_nano_s42.npz (cal_acc_d4=0.9767)
+[v7_teacher:nano] done in 11.2 min -> /tmp/v7_scratch/teachers/ft_nano_s42.safetensors
